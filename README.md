@@ -2,7 +2,9 @@
 
 DeepSeek Harness（DSH）会话彻底清理插件：在侧栏会话右键菜单新增 **「删除对话与本次工作产生的文件」**，把会话目录、投影缓存、工作区记账与本次会话产出的文件一起清理干净。
 
-适配版本：**DSH 0.3.0-rc.5**（`engines.dsh: >=0.3.0-rc.5 <0.4.0`）。
+适配版本：**DSH 0.3.0-rc.5 至 0.4.0-rc.2**（`engines.dsh: >=0.3.0-rc.5 <0.5.0`）。
+
+在 `0.4.0-rc.2` 上检测到 `workspaceRegistry.deleteSession` 时走官方永久删除路径，一次清理根会话、子代理与侧会话；旧版 DSH 回退到归档 + 手动清理流程。
 
 ---
 
@@ -11,8 +13,9 @@ DeepSeek Harness（DSH）会话彻底清理插件：在侧栏会话右键菜单�
 - **显式选择文件**：弹窗列出本次会话识别到的产物，默认只勾选工作目录内可删除的普通文件；全部不勾选时只清理会话，文件全部保留。
 - **会话 ID 严格校验**：只接受 `session-<uuid>` 或裸 UUID，拒绝 `.`、`..`、路径分隔符与任意非 UUID 输入；只定位 `sessions/<bucket>/<id>` 的直接子目录，符号链接目录直接拒绝。
 - **路径白名单校验**：删除请求里的每个路径必须命中会话产物清单；显式目录目标拒绝；工作目录外文件需显式允许；工作目录内文件逐个校验父目录真实路径，阻断 junction / symlink 逃逸。
-- **走 Host 官方服务**：通过 `workspaceRegistry` 完成归档、取消置顶、从工作区移除、清除归档标记；通过 `storageDomain` 的 `session_projcache` 表删除投影缓存，不再直接改 `workspace.json`。
+- **走 Host 官方服务**：`0.4.0-rc.2` 起优先调用 `workspaceRegistry.deleteSession(id)`，由官方处理会话历史、子代理与侧会话、header 索引、工作区/归档/置顶引用；旧版 DSH 回退到 `archiveSession` + `unpinSession` + `detachSession` + `unarchiveSession`。投影缓存统一通过 `storageDomain` 的 `session_projcache` 表删除，不再直接改 `workspace.json`。
 - **运行中会话保护**：未归档会话先调用 `workspaceRegistry.archiveSession(id)`（不带 `stopActivity`），会话仍在运行时归档抛 `workspace/session-active`，立即中止，零删盘。
+- **多会话投影缓存清理**：官方 `deleteSession` 返回的根会话与子会话/侧会话 id 逐个清理投影缓存，报告 `projcache.items` 记录每一条结果。
 - **多帧 zstd 解析**：按 zstd 帧结构遍历帧边界，逐帧解压；尾部截断帧、坏帧、坏 JSON 行都会进入 `warnings`，不静默丢弃。
 - **工具调用识别**：覆盖 `write` / `edit` / `apply_patch`（Add / Update / Delete / Move to）/ `present`，结合 `tool/result` 的 `isError` 跳过失败调用；Windows 下路径键大小写不敏感去重。
 - **真实状态报告**：只有会话目录已删除、工作区状态已更新、投影缓存已清理、文件无失败、解析无告警时 `ok` 才为 `true`；部分失败返回 `ok: false, partial: true` 并列出未完成项。
@@ -47,10 +50,25 @@ dsh plugin --profile desktop add link:<仓库绝对路径>
 
 ## 删除顺序
 
+### DSH 0.4.0-rc.2 及以上（检测到 `deleteSession`）
+
 ```text
 ① workspaceRegistry.archiveSession(id)
    会话仍在运行时抛 workspace/session-active，立即中止，零删盘
-② 删除勾选的文件（仅会话记录中识别到的普通文件）
+② workspaceRegistry.deleteSession(id)
+   官方删除根会话、子代理与侧会话、header 索引、工作区/归档/置顶引用
+   返回已删除 id 列表（根会话在前）；失败时回滚第 ① 步归档
+③ 复核根会话目录已消失，复核工作区无残留引用
+④ 删除勾选的文件（仅根会话记录中识别到的普通文件）
+⑤ 对返回的每个 id 调 storageDomain.get("session_projcache").table("sessions").delete(id)
+⑥ sessions.refresh() 刷新客户端列表
+```
+
+### 旧版 DSH（没有 `deleteSession`）
+
+```text
+① workspaceRegistry.archiveSession(id)
+② 删除勾选的文件
 ③ 删除 session 目录，并复核目录已消失
 ④ workspaceRegistry.unpinSession(id)
    遍历 workspaceRegistry.list()，对包含该会话的工作区调用 detachSession(id)
@@ -59,15 +77,15 @@ dsh plugin --profile desktop add link:<仓库绝对路径>
 ⑥ sessions.refresh() 刷新客户端列表
 ```
 
-第 ③ 步失败时会尝试 `unarchiveSession` 回滚归档，并把报告标为失败。投影缓存优先经 `storageDomain` 删除内存与磁盘记录；domain 未打开时回退到文件删除。
+旧版第 ③ 步失败时会尝试 `unarchiveSession` 回滚归档，并把报告标为失败。投影缓存优先经 `storageDomain` 删除内存与磁盘记录；domain 未打开时回退到文件删除。
 
 ---
 
 ## 清理范围
 
 ```text
-~/.dsh/sessions/<编码后的 cwd>/session-<id>/     整个会话目录
-~/.dsh/storages/session_projcache/sessions/<id>.json
+~/.dsh/sessions/<编码后的 cwd>/session-<id>/     根会话目录（0.4.0 官方删除还会清理子代理/侧会话目录）
+~/.dsh/storages/session_projcache/sessions/<id>.json   根会话与已删除子会话的投影缓存
 workspaceRegistry 的 sessionIds / archivedSessionIds / pinnedSessionIds
 ```
 
@@ -99,8 +117,8 @@ workspaceRegistry 的 sessionIds / archivedSessionIds / pinnedSessionIds
 | `code` / `error` | 失败时的机器码与说明 |
 | `files` | `removed` / `failed` / `skipped` 三个列表 |
 | `sessionDir` | 会话目录清理状态 |
-| `projcache` | 投影缓存清理状态 |
-| `workspace` | 归档、detach、取消置顶、取消归档与回滚状态 |
+| `projcache` | 投影缓存清理状态；`items[]` 记录每个 id 的 `status` / `removed` / `path` / `error` |
+| `workspace` | `mode`（`deleteSession` 或 `archive-manual`）、`status`、`deleted[]`、`descendants`、归档/detach/取消置顶/取消归档与回滚状态 |
 | `warnings` / `errors` | 日志解析告警与执行错误 |
 
 客户端只在 `report.ok === true` 时显示绿色「已删除」；`partial` 显示橙色「部分完成」并列出未完成项。
@@ -115,8 +133,11 @@ workspaceRegistry 的 sessionIds / archivedSessionIds / pinnedSessionIds
 | `log-missing` | 404 | 会话日志缺失 |
 | `log-unreadable` | 422 | 日志超过 512 MiB、zstd 帧损坏或无法读取 |
 | `session-active` | 409 | 会话仍在运行，归档被拒 |
+| `session-busy` | 409 | `deleteSession` 时子会话仍被其它进程持有或释放超时；已回滚归档，零删盘 |
+| `delete-failed` | 500 | `deleteSession` 失败或未确认删除根会话；已尝试回滚归档 |
 | `workspace-service-missing` | 503 | Host 未提供 `workspaceRegistry` |
 | `archive-failed` / `archive-unavailable` | 500 | 归档失败或归档接口不可用 |
+| `partial` | 200 | 会话目录已删除，但文件、工作区或投影缓存存在未完成项 |
 
 ---
 
@@ -173,7 +194,7 @@ node --check client.js
 node test/regression-test.mjs
 ```
 
-隔离回归测试使用临时 `DSH_HOME`，不会触碰真实会话。当前覆盖 19 项：非法会话 ID、目标目录定位、空 `paths`、缺省 `paths`、清单外路径、外部路径开关、目录目标、junction 逃逸、活动会话中止、工作区与投影缓存服务调用、`apply_patch` 与失败工具结果、多帧 zstd 与截断尾帧、投影缓存失败、工作区 detach 失败、HTTP 防护头、默认跳过外部文件、缺失工作区服务、目录删除失败回滚归档、日志缺失与目录缺失区分。
+隔离回归测试使用临时 `DSH_HOME`，不会触碰真实会话。当前覆盖 **25 项**：非法会话 ID、目标目录定位、空 `paths`、缺省 `paths`、清单外路径、外部路径开关、目录目标、junction 逃逸、活动会话中止、旧版工作区与投影缓存服务调用、`apply_patch` 与失败工具结果、多帧 zstd 与截断尾帧、投影缓存失败、工作区 detach 失败、HTTP 防护头、默认跳过外部文件、缺失工作区服务、目录删除失败回滚归档、日志缺失与目录缺失区分，以及 0.4.0 的 6 项：`deleteSession` 清理根会话与子会话、失败回滚且零删文件、持有者占用返回 409 并回滚、活动会话不调用 `deleteSession`、未确认删除根会话判失败、子会话投影缓存失败转 `partial`。
 
 宿主端是否装载：
 
@@ -185,7 +206,7 @@ cat ~/.dsh/dsh-session-purge/loaded.json
 
 ```js
 window.__DSH_SESSION_PURGE__
-// { applied: true, steps: ["menu:ok","overlay:ok"], canArchive: true, canRefreshList: true, hasContextMenus: true }
+// { applied: true, steps: ["menu:ok","overlay:ok"], canArchive: true, canDeleteSession: true, canRefreshList: true, hasContextMenus: true }
 ```
 
 ---
@@ -205,7 +226,8 @@ window.__DSH_SESSION_PURGE__
 ## 已知限制
 
 - 一次清理一个会话，没有批量操作。
-- 产物清单只覆盖会话日志中可识别的工具调用；shell 重定向、MCP 与子代理独立会话不纳入。
+- 产物文件清单只覆盖根会话日志中可识别的工具调用；shell 重定向、MCP 与子代理/侧会话产生的文件不纳入。0.4.0 下子代理与侧会话的目录、投影缓存会随官方 `deleteSession` 一起清理，但它们的产物文件不在勾选清单内。
+- 旧版 DSH 没有 `deleteSession`，只清理根会话目录与工作区引用，子代理与侧会话不随同删除。
 - 会话日志上限 512 MiB；超过上限时显式报错，不静默丢弃。
 - 日志尾部损坏帧与坏 JSON 行会在 `warnings` 中显示，并使清理报告转为 `partial`。
 - 归档失败时客户端保留弹窗并展示原因；会话目录缺失时提供「从侧栏移除这一行」，归档接口失败会显示具体错误。

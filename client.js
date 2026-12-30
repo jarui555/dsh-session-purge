@@ -438,7 +438,9 @@ window.__ModuleLoader__.load({
         const boxBg = ok ? "#EAF7F1" : C.warnBg;
         const wsLine =
           ws.status === "updated"
-            ? "工作区：已移除会话引用"
+            ? ws.mode === "deleteSession"
+              ? "工作区：已由官方 deleteSession 清理会话与引用"
+              : "工作区：已移除会话引用"
             : ws.status === "rolled-back"
               ? "工作区：已回滚归档，会话保留"
               : ws.status === "failed"
@@ -450,9 +452,14 @@ window.__ModuleLoader__.load({
             : sd.status === "failed"
               ? `会话目录：删除失败${sd.error ? `（${sd.error}）` : ""}`
               : "会话目录：未执行";
+        const pcRemoved = Array.isArray(pc.items)
+          ? pc.items.filter((item) => item.status === "removed").length
+          : 0;
         const pcLine =
           pc.status === "removed"
-            ? "投影缓存：已清理"
+            ? pcRemoved > 1
+              ? `投影缓存：已清理 ${pcRemoved} 条`
+              : "投影缓存：已清理"
             : pc.status === "missing"
               ? "投影缓存：无需清理"
               : pc.status === "failed"
@@ -509,6 +516,17 @@ window.__ModuleLoader__.load({
             ),
             report && report.workspace && report.workspace.detached
               ? h("div", null, `工作区成员引用：已移除 ${report.workspace.detached} 条`)
+              : null,
+            report && report.workspace && report.workspace.mode === "deleteSession"
+              ? h(
+                  "div",
+                  null,
+                  `官方删除：清理 ${(report.workspace.deleted || []).length} 个会话${
+                    report.workspace.descendants
+                      ? `（含子代理/侧会话 ${report.workspace.descendants} 个）`
+                      : ""
+                  }`,
+                )
               : null,
             report && report.workspace && report.workspace.archivedFirst
               ? h("div", null, "归档：已由本插件临时收走并清理归档记录")
@@ -1059,6 +1077,7 @@ window.__ModuleLoader__.load({
         const ws = svc("workspaces");
         const ss = svc("sessions");
         diag.canArchive = !!(ws && typeof ws.archiveSession === "function");
+        diag.canDeleteSession = !!(ws && typeof ws.deleteSession === "function");
         diag.canRefreshList = !!(ss && (ss.refresh || ss.refreshList || (ss.manager && ss.manager.refreshList)));
         diag.hasContextMenus = !!svc("contextMenus");
       } catch {

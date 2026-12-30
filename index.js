@@ -619,6 +619,60 @@ async function finalizeWorkspace(registry, sessionId) {
   return { ok: errors.length === 0, detached, unarchived, unpinned, errors };
 }
 
+function verifyWorkspaceCleared(registry, ids) {
+  const errors = [];
+  const residual = [];
+  try {
+    const archived = Array.isArray(registry.archivedSessionIds) ? registry.archivedSessionIds : [];
+    const pinned = Array.isArray(registry.pinnedSessionIds) ? registry.pinnedSessionIds : [];
+    for (const id of ids) {
+      if (archived.includes(id)) residual.push(`archivedSessionIds:${id}`);
+      if (pinned.includes(id)) residual.push(`pinnedSessionIds:${id}`);
+    }
+    for (const workspace of registry.list() || []) {
+      const members = workspace.sessionIds || [];
+      for (const id of ids) {
+        if (members.includes(id)) residual.push(`workspace:${workspace.id}:${id}`);
+      }
+    }
+  } catch (error) {
+    errors.push(`复核工作区状态失败：${errText(error)}`);
+  }
+  if (residual.length) errors.push(`工作区仍有残留引用：${residual.join(", ")}`);
+  return { ok: errors.length === 0, residual, errors };
+}
+
+async function deleteViaRegistry(registry, sessionId) {
+  try {
+    const result = await registry.deleteSession(sessionId);
+    const deleted = Array.isArray(result) ? result.filter((item) => typeof item === "string") : [];
+    if (!deleted.includes(sessionId)) {
+      return {
+        ok: false,
+        code: "delete-failed",
+        error: "workspaceRegistry.deleteSession 未确认删除根会话",
+        deleted,
+      };
+    }
+    return { ok: true, deleted, descendants: Math.max(0, deleted.length - 1) };
+  } catch (error) {
+    const text = `${error && error.name} ${error && error.code} ${errText(error)}`.toLowerCase();
+    const busy =
+      text.includes("release") ||
+      text.includes("owned") ||
+      text.includes("timeout") ||
+      text.includes("busy") ||
+      text.includes("lock") ||
+      text.includes("active");
+    return {
+      ok: false,
+      code: busy ? "session-busy" : "delete-failed",
+      error: `官方删除失败：${errText(error)}`,
+      deleted: [],
+    };
+  }
+}
+
 async function removeProjectionCache(sessionId, file, services) {
   let fileExists = false;
   try {
@@ -722,6 +776,36 @@ export function buildPreview(sessionId) {
   };
 }
 
+function finishReport(report) {
+  if (report.files.failed.length) {
+    report.errors.push(`${report.files.failed.length} 个文件删除失败`);
+  }
+  if (report.warnings.length) {
+    for (const warning of report.warnings) report.errors.push(`日志解析：${warning}`);
+  }
+  if (report.workspace.status === "failed" && report.workspace.errors.length) {
+    for (const item of report.workspace.errors) {
+      if (!report.errors.includes(item)) report.errors.push(item);
+    }
+  }
+
+  const failed =
+    report.errors.length > 0 ||
+    report.sessionDir.status !== "removed" ||
+    report.projcache.status === "failed" ||
+    report.workspace.status !== "updated";
+  report.ok = !failed;
+  report.partial = failed && report.sessionDir.status === "removed";
+  report.code = report.ok ? "ok" : report.partial ? "partial" : "failed";
+  report.error = report.ok
+    ? ""
+    : report.partial
+      ? "操作已执行，但存在未完成项，请查看报告"
+      : report.errors[0] || "删除失败";
+  report.httpStatus = report.ok || report.partial ? 200 : 500;
+  return report;
+}
+
 export async function runPurge(body, services = {}) {
   let sessionId;
   try {
@@ -789,14 +873,17 @@ export async function runPurge(body, services = {}) {
     session: { id: located.sessionId, dir: located.dir, cwd },
     files: { removed: [], failed: [], skipped: [] },
     sessionDir: { status: "pending", removed: false, error: null },
-    projcache: { status: "pending", removed: false, path: projcacheFile, error: null },
+    projcache: { status: "pending", removed: false, path: projcacheFile, error: null, items: [] },
     workspace: {
       status: "pending",
+      mode: "pending",
       archivedFirst: false,
       wasArchived: false,
       detached: 0,
       unarchived: false,
       unpinned: false,
+      deleted: [],
+      descendants: 0,
       errors: [],
     },
     warnings,
@@ -839,6 +926,82 @@ export async function runPurge(body, services = {}) {
     };
   }
   report.workspace.status = "archived";
+
+  if (typeof registry.deleteSession === "function" && !archive.unknown) {
+    const official = await deleteViaRegistry(registry, sessionId);
+    if (!official.ok) {
+      report.workspace.status = "failed";
+      report.workspace.errors.push(official.error);
+      if (report.workspace.archivedFirst && typeof registry.unarchiveSession === "function") {
+        try {
+          await registry.unarchiveSession(sessionId);
+          report.workspace.archivedFirst = false;
+          report.workspace.rollback = "unarchived";
+          report.workspace.status = "rolled-back";
+        } catch (rollbackError) {
+          report.workspace.errors.push(`回滚归档失败：${errText(rollbackError)}`);
+        }
+      }
+      return {
+        ...report,
+        code: official.code,
+        error: official.error,
+        httpStatus: official.code === "session-busy" ? 409 : 500,
+      };
+    }
+
+    report.workspace.mode = "deleteSession";
+    report.workspace.deleted = official.deleted;
+    report.workspace.descendants = official.descendants;
+
+    if (fs.existsSync(located.dir)) {
+      report.sessionDir.status = "failed";
+      report.sessionDir.error = "会话目录仍存在";
+      report.errors.push(`会话目录删除失败：${report.sessionDir.error}`);
+      report.workspace.status = "failed";
+    } else {
+      report.sessionDir.status = "removed";
+      report.sessionDir.removed = true;
+      const verified = verifyWorkspaceCleared(registry, official.deleted);
+      report.workspace.errors.push(...verified.errors);
+      report.workspace.status = verified.ok ? "updated" : "failed";
+      if (!verified.ok) report.errors.push(...verified.errors);
+    }
+
+    if (deleteFiles && report.sessionDir.removed) {
+      const result = await removeFiles(plan, cwd, allowOutside);
+      report.files.removed = result.removed;
+      report.files.failed = result.failed;
+      report.files.skipped.push(...result.skipped);
+    }
+
+    if (report.sessionDir.removed) {
+      const items = [];
+      for (const memberId of official.deleted) {
+        const memberFile = path.join(PROJCACHE_DIR, `${memberId}.json`);
+        const item = await removeProjectionCache(memberId, memberFile, services);
+        items.push({ id: memberId, ...item });
+      }
+      const failedItems = items.filter((item) => item.status === "failed");
+      const removedItems = items.filter((item) => item.status === "removed");
+      report.projcache = {
+        status: failedItems.length ? "failed" : removedItems.length ? "removed" : "missing",
+        removed: removedItems.length > 0,
+        path: projcacheFile,
+        error: failedItems.length ? failedItems[0].error : null,
+        items,
+      };
+      for (const item of failedItems) {
+        if (item.error) report.errors.push(item.error);
+      }
+    } else {
+      report.projcache.status = "skipped";
+    }
+
+    return finishReport(report);
+  }
+
+  report.workspace.mode = "archive-manual";
 
   if (deleteFiles) {
     const result = await removeFiles(plan, cwd, allowOutside);
@@ -888,33 +1051,7 @@ export async function runPurge(body, services = {}) {
     if (report.workspace.status === "archived") report.workspace.status = "failed";
   }
 
-  if (report.files.failed.length) {
-    report.errors.push(`${report.files.failed.length} 个文件删除失败`);
-  }
-  if (warnings.length) {
-    for (const warning of warnings) report.errors.push(`日志解析：${warning}`);
-  }
-  if (report.workspace.status === "failed" && report.workspace.errors.length) {
-    for (const item of report.workspace.errors) {
-      if (!report.errors.includes(item)) report.errors.push(item);
-    }
-  }
-
-  const failed =
-    report.errors.length > 0 ||
-    report.sessionDir.status !== "removed" ||
-    report.projcache.status === "failed" ||
-    report.workspace.status !== "updated";
-  report.ok = !failed;
-  report.partial = failed && report.sessionDir.status === "removed";
-  report.code = report.ok ? "ok" : report.partial ? "partial" : "failed";
-  report.error = report.ok
-    ? ""
-    : report.partial
-      ? "操作已执行，但存在未完成项，请查看报告"
-      : report.errors[0] || "删除失败";
-  report.httpStatus = report.ok || report.partial ? 200 : 500;
-  return report;
+  return finishReport(report);
 }
 
 /* ── HTTP 路由 ─────────────────────────────────────────── */

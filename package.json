@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-purge",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "type": "module",
   "description": "DeepSeek Harness 会话彻底清理插件：右键删除对话、会话目录、投影缓存与本次工作产生的文件",
@@ -42,10 +42,10 @@
     }
   },
   "engines": {
-    "dsh": ">=0.3.0-rc.5 <0.4.0"
+    "dsh": ">=0.3.0-rc.5 <0.5.0"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1"
   },
-  "dshTarget": "0.3.0-rc.5"
+  "dshTarget": "0.4.0-rc.2"
 }

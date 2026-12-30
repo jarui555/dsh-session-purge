@@ -1,4 +1,4 @@
-﻿import fs from "node:fs";
+import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
 import zlib from "node:zlib";
@@ -139,21 +139,48 @@ function makeRegistry(activeIds = [], options = {}) {
     state,
   };
   if (options.attach !== false) state.workspaces[0].sessionIds.push(options.sessionId || "");
+  if (options.deleteSession) {
+    registry.deleteSession = async (id) => {
+      state.calls.push(`delete:${id}`);
+      if (options.deleteFail) {
+        const error = new Error(options.deleteFailMessage || "delete boom");
+        if (options.deleteFailCode) error.code = options.deleteFailCode;
+        throw error;
+      }
+      if (options.deleteReturnsEmpty) return [];
+      const members = [id, ...(options.descendants || [])];
+      const gone = [];
+      for (const member of members) {
+        const dir = path.join(BUCKET, member);
+        if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+        gone.push(member);
+        state.archived = state.archived.filter((item) => item !== member);
+        state.pinned = state.pinned.filter((item) => item !== member);
+        for (const workspace of state.workspaces) {
+          workspace.sessionIds = workspace.sessionIds.filter((item) => item !== member);
+        }
+      }
+      state.deleted = gone;
+      return gone;
+    };
+  }
   return registry;
 }
 
 function makeDomain(id, file, options = {}) {
   const calls = [];
+  const files = options.files || { [id]: file };
   const table = {
     get(key) {
       calls.push(`get:${key}`);
-      return fs.existsSync(file) ? { id } : undefined;
+      return files[key] && fs.existsSync(files[key]) ? { id: key } : undefined;
     },
     async delete(key) {
       calls.push(`delete:${key}`);
-      if (options.fail) throw new Error("cache boom");
+      if (options.fail || (options.failKey && options.failKey === key)) throw new Error("cache boom");
+      const target = files[key];
       try {
-        fs.unlinkSync(file);
+        if (target) fs.unlinkSync(target);
       } catch {
         /* 鏂囦欢宸蹭笉鍦?*/
       }
@@ -651,8 +678,168 @@ await test("missing log has its own code and preserves session dir", async () =>
   assert.equal(fs.existsSync(sessionDir), false);
 });
 
+/* 20. 0.4.0：官方 deleteSession 一次清理根会话、子会话与工作区引用 */
+await test("0.4.0 deleteSession removes descendants and uses official registry", async () => {
+  const id = "session-15151515-1515-4515-8515-151515151515";
+  const child = "session-15151515-1515-4515-8515-151515151516";
+  const file = path.join(CWD, "official-file.txt");
+  touch(file);
+  const rootDir = writeSession(id, CWD, [{ name: "write", args: { file_path: file } }]);
+  const childDir = writeSession(child, CWD, []);
+  const rootCache = path.join(STORAGE, `${id}.json`);
+  const childCache = path.join(STORAGE, `${child}.json`);
+  touch(rootCache, "{}");
+  touch(childCache, "{}");
+  const registry = makeRegistry([], { sessionId: id, deleteSession: true, descendants: [child] });
+  registry.state.pinned.push(id, child);
+  registry.state.workspaces[0].sessionIds.push(child);
+  const domain = makeDomain(id, rootCache, { files: { [id]: rootCache, [child]: childCache } });
+  const out = await mod.runPurge(
+    { sessionId: id, deleteFiles: true, paths: [file] },
+    { workspaceRegistry: registry, storageDomain: domain.storageDomain },
+  );
+  assert.equal(out.ok, true, JSON.stringify(out.errors));
+  assert.equal(out.workspace.mode, "deleteSession");
+  assert.equal(out.workspace.status, "updated");
+  assert.equal(out.workspace.descendants, 1);
+  assert.deepEqual(out.workspace.deleted, [id, child]);
+  assert.deepEqual(registry.state.calls, [`archive:${id}`, `delete:${id}`]);
+  assert.equal(fs.existsSync(rootDir), false);
+  assert.equal(fs.existsSync(childDir), false);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(fs.existsSync(rootCache), false);
+  assert.equal(fs.existsSync(childCache), false);
+  assert.equal(out.projcache.status, "removed");
+  assert.equal(out.projcache.items.length, 2);
+  assert.deepEqual(out.projcache.items.map((item) => item.id), [id, child]);
+  assert.equal(out.workspace.detached, 0);
+  assert.equal(out.workspace.unpinned, false);
+});
+
+/* 21. 0.4.0：deleteSession 失败回滚归档，文件与会话目录都保留 */
+await test("0.4.0 deleteSession failure rolls back archive with zero file deletion", async () => {
+  const id = "session-16161616-1616-4616-8616-161616161616";
+  const file = path.join(CWD, "official-fail.txt");
+  touch(file);
+  const dir = writeSession(id, CWD, [{ name: "write", args: { file_path: file } }]);
+  const registry = makeRegistry([], { sessionId: id, deleteSession: true, deleteFail: true });
+  const out = await mod.runPurge(
+    { sessionId: id, deleteFiles: true, paths: [file] },
+    { workspaceRegistry: registry, storageDomain: {} },
+  );
+  assert.equal(out.ok, false);
+  assert.equal(out.code, "delete-failed");
+  assert.equal(out.httpStatus, 500);
+  assert.equal(out.workspace.status, "rolled-back");
+  assert.equal(out.workspace.rollback, "unarchived");
+  assert.deepEqual(registry.state.calls, [`archive:${id}`, `delete:${id}`, `unarchive:${id}`]);
+  assert.equal(fs.existsSync(file), true);
+  assert.equal(fs.existsSync(dir), true);
+  assert.equal(out.files.removed.length, 0);
+});
+
+/* 22. 0.4.0：deleteSession 被其它持有者占用时返回 409 并回滚 */
+await test("0.4.0 deleteSession busy maps to 409 and rolls back", async () => {
+  const id = "session-17171717-1717-4717-8717-171717171717";
+  const file = path.join(CWD, "official-busy.txt");
+  touch(file);
+  const dir = writeSession(id, CWD, [{ name: "write", args: { file_path: file } }]);
+  const registry = makeRegistry([], {
+    sessionId: id,
+    deleteSession: true,
+    deleteFail: true,
+    deleteFailCode: "workspace/session-release-timeout",
+    deleteFailMessage: "session still owned by another process",
+  });
+  const out = await mod.runPurge(
+    { sessionId: id, deleteFiles: true, paths: [file] },
+    { workspaceRegistry: registry, storageDomain: {} },
+  );
+  assert.equal(out.ok, false);
+  assert.equal(out.code, "session-busy");
+  assert.equal(out.httpStatus, 409);
+  assert.equal(out.workspace.status, "rolled-back");
+  assert.equal(fs.existsSync(file), true);
+  assert.equal(fs.existsSync(dir), true);
+});
+
+/* 23. 0.4.0：活动会话在归档检查阶段中止，不调用 deleteSession */
+await test("0.4.0 active session aborts before deleteSession", async () => {
+  const id = "session-18181818-1818-4818-8818-181818181818";
+  const file = path.join(CWD, "official-active.txt");
+  touch(file);
+  const dir = writeSession(id, CWD, [{ name: "write", args: { file_path: file } }]);
+  const registry = makeRegistry([id], { sessionId: id, deleteSession: true });
+  const out = await mod.runPurge(
+    { sessionId: id, deleteFiles: true, paths: [file] },
+    { workspaceRegistry: registry, storageDomain: {} },
+  );
+  assert.equal(out.ok, false);
+  assert.equal(out.code, "session-active");
+  assert.equal(out.httpStatus, 409);
+  assert.deepEqual(registry.state.calls, [`archive:${id}`]);
+  assert.equal(out.workspace.deleted.length, 0);
+  assert.equal(fs.existsSync(file), true);
+  assert.equal(fs.existsSync(dir), true);
+});
+
+/* 24. 0.4.0：deleteSession 未确认删除根会话时按失败处理并回滚 */
+await test("0.4.0 deleteSession without root confirmation is a failure", async () => {
+  const id = "session-19191919-1919-4919-8919-191919191919";
+  const file = path.join(CWD, "official-unconfirmed.txt");
+  touch(file);
+  const dir = writeSession(id, CWD, [{ name: "write", args: { file_path: file } }]);
+  const registry = makeRegistry([], { sessionId: id, deleteSession: true, deleteReturnsEmpty: true });
+  const out = await mod.runPurge(
+    { sessionId: id, deleteFiles: true, paths: [file] },
+    { workspaceRegistry: registry, storageDomain: {} },
+  );
+  assert.equal(out.ok, false);
+  assert.equal(out.code, "delete-failed");
+  assert.equal(out.workspace.status, "rolled-back");
+  assert.equal(fs.existsSync(file), true);
+  assert.equal(fs.existsSync(dir), true);
+});
+
+/* 25. 0.4.0：子会话投影缓存删除失败 -> partial，根缓存仍清掉 */
+await test("0.4.0 descendant projection cache failure reports partial", async () => {
+  const id = "session-20202020-2020-4020-8020-202020202020";
+  const child = "session-20202020-2020-4020-8020-202020202021";
+  const file = path.join(CWD, "official-partial.txt");
+  touch(file);
+  const rootDir = writeSession(id, CWD, [{ name: "write", args: { file_path: file } }]);
+  const childDir = writeSession(child, CWD, []);
+  const rootCache = path.join(STORAGE, `${id}.json`);
+  const childCache = path.join(STORAGE, `${child}.json`);
+  touch(rootCache, "{}");
+  touch(childCache, "{}");
+  const registry = makeRegistry([], { sessionId: id, deleteSession: true, descendants: [child] });
+  registry.state.workspaces[0].sessionIds.push(child);
+  const domain = makeDomain(id, rootCache, {
+    files: { [id]: rootCache, [child]: childCache },
+    failKey: child,
+  });
+  const out = await mod.runPurge(
+    { sessionId: id, deleteFiles: true, paths: [file] },
+    { workspaceRegistry: registry, storageDomain: domain.storageDomain },
+  );
+  assert.equal(out.ok, false);
+  assert.equal(out.partial, true);
+  assert.equal(out.code, "partial");
+  assert.equal(out.workspace.status, "updated");
+  assert.equal(out.sessionDir.removed, true);
+  assert.equal(out.projcache.status, "failed");
+  assert.equal(out.projcache.items.length, 2);
+  assert.equal(out.projcache.items[0].status, "removed");
+  assert.equal(out.projcache.items[1].status, "failed");
+  assert.equal(fs.existsSync(rootDir), false);
+  assert.equal(fs.existsSync(childDir), false);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(fs.existsSync(rootCache), false);
+  assert.equal(fs.existsSync(childCache), true);
+});
+
 const failed = results.filter((item) => !item.ok);
 fs.writeFileSync(path.join(HERE, "regression-result.json"), JSON.stringify({ at: new Date().toISOString(), results }, null, 2));
 console.log(`\n${results.length - failed.length}/${results.length} passed`);
 process.exitCode = failed.length ? 1 : 0;
-

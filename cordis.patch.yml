@@ -1,0 +1,14 @@
+# ============================================================================
+# dsh-session-purge —— bundle 挂载声明
+# ============================================================================
+# DSH 启动时按 bundle 层栈叠加各插件 patch，本文件把「会话彻底删除」插进
+# Web profile 的配置树。插件自身带一个 webServer 路由，供面板调用。
+#
+# 安装（官方 CLI）：
+#   git clone https://github.com/jarui555/dsh-session-purge.git
+#   dsh plugin --profile desktop add link:<仓库绝对路径>
+# ============================================================================
+
+- insert:
+    - id: dsh-session-purge
+      name: dsh-session-purge

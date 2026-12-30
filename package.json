@@ -1,0 +1,51 @@
+{
+  "name": "dsh-session-purge",
+  "version": "1.2.0",
+  "private": true,
+  "type": "module",
+  "description": "DeepSeek Harness 会话彻底清理插件：右键删除对话、会话目录、投影缓存与本次工作产生的文件",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "cordis",
+    "session",
+    "purge",
+    "cleanup"
+  ],
+  "license": "MIT",
+  "author": "jarui555",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jarui555/dsh-session-purge.git"
+  },
+  "homepage": "https://github.com/jarui555/dsh-session-purge#readme",
+  "bugs": {
+    "url": "https://github.com/jarui555/dsh-session-purge/issues"
+  },
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-context-menu"
+      ]
+    }
+  },
+  "engines": {
+    "dsh": ">=0.3.0-rc.5 <0.4.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1"
+  },
+  "dshTarget": "0.3.0-rc.5"
+}

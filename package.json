@@ -3,7 +3,7 @@
   "version": "1.3.0",
   "private": true,
   "type": "module",
-  "description": "DeepSeek Harness 会话彻底清理插件：右键删除对话、会话目录、投影缓存与本次工作产生的文件",
+  "description": "归档不是删除：DSH 右键彻底清理会话日志、投影缓存、工作区引用与本次工作产生的文件",
   "keywords": [
     "dsh",
     "deepseek-harness",

@@ -36,6 +36,24 @@ window.__ModuleLoader__.load({
       return null;
     }
 
+    /** 可选服务：不写进 inject，缺失时返回 null，不影响插件在旧版 DSH 激活 */
+    function optionalSvc(name) {
+      try {
+        if (hostCtx && typeof hostCtx.get === "function") {
+          const value = hostCtx.get(name);
+          if (value) return value;
+        }
+      } catch {
+        /* 服务未就绪 */
+      }
+      try {
+        if (hostCtx && hostCtx[name]) return hostCtx[name];
+      } catch {
+        /* 服务未就绪 */
+      }
+      return null;
+    }
+
     const C = {
       text: "#1a1a1a",
       muted: "#6b6b6b",
@@ -250,6 +268,43 @@ window.__ModuleLoader__.load({
         }
       };
 
+      /**
+       * 让当前窗口松开目标会话的写句柄。
+       * 0.4.0 的 deleteSession 会在目标仍被打开的标签页/主视图持有时抛 SessionAlreadyOwnedError。
+       * uiWorkspace.archiveSession 在目标为当前主视图时会清空选择并释放 mainView 引用；
+       * 归档态同时让 recentViews 放弃该会话，等引用计数归零后再让 Host 删除。
+       */
+      const releaseUiHold = async () => {
+        const uiWs = optionalSvc("uiWorkspace");
+        const ws = uiWs || svc("workspaces");
+        if (!ws || typeof ws.archiveSession !== "function") return { archivedByUs: false };
+        let already = false;
+        try {
+          const workspaces = svc("workspaces");
+          const snapshot = workspaces && workspaces.list && workspaces.list.getSnapshot
+            ? workspaces.list.getSnapshot()
+            : null;
+          already = !!(snapshot && Array.isArray(snapshot.archivedSessionIds) && snapshot.archivedSessionIds.includes(sessionId));
+        } catch {
+          already = false;
+        }
+        await ws.archiveSession(sessionId);
+        const ss = svc("sessions");
+        if (ss && typeof ss.retainInfo === "function") {
+          const deadline = Date.now() + 800;
+          while (Date.now() < deadline) {
+            try {
+              const info = ss.retainInfo(sessionId).getSnapshot();
+              if (!info || info.referenceCount === 0) break;
+            } catch {
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 40));
+          }
+        }
+        return { archivedByUs: !already };
+      };
+
       /** 让侧栏收走一行：归档走官方 Workspace 服务，再刷新列表 */
       const dropFromSidebar = async () => {
         let archiveError = "";
@@ -278,17 +333,45 @@ window.__ModuleLoader__.load({
         setErrorCode("");
         setSidebarError("");
         setRefreshNote("");
+        let archivedByUs = false;
+        const rollbackArchive = async () => {
+          if (!archivedByUs) return;
+          archivedByUs = false;
+          try {
+            const uiWs = optionalSvc("uiWorkspace");
+            const ws = uiWs || svc("workspaces");
+            if (ws && typeof ws.unarchiveSession === "function") await ws.unarchiveSession(sessionId);
+            await refreshSessionList();
+          } catch {
+            /* 回滚失败不覆盖原始删除错误 */
+          }
+        };
         try {
-          // 归档、活动会话检查、删盘全部由 host 端按顺序执行；
-          // 客户端只在成功后刷新列表，失败时保留弹窗并展示原因。
+          // 0.4.0 的 deleteSession 要求目标没有活跃写句柄：先让当前窗口归档并清空主视图，
+          // 释放它对目标会话的引用；活动检查、删盘仍由 host 端按顺序执行。
+          try {
+            const released = await releaseUiHold();
+            archivedByUs = released.archivedByUs === true;
+          } catch {
+            /* 归档被拒时交给 host 的活动检查返回统一错误 */
+          }
           const body = {
             sessionId,
             deleteFiles,
             allowOutside,
             paths: deleteFiles ? Array.from(picked) : [],
           };
-          const r = await api("/purge", { method: "POST", body: JSON.stringify(body) });
+          let r = null;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            r = await api("/purge", { method: "POST", body: JSON.stringify(body) });
+            if (r && r.code === "session-open" && attempt < 2) {
+              await new Promise((resolve) => setTimeout(resolve, 200));
+              continue;
+            }
+            break;
+          }
           if (!r.ok && !r.partial) {
+            await rollbackArchive();
             setError(r.error || "删除失败");
             setErrorCode(r.code || "");
             setReport(r.report || null);
@@ -302,6 +385,7 @@ window.__ModuleLoader__.load({
           setPhase("done");
           if (!refreshed.ok) setRefreshNote(`列表刷新失败：${refreshed.error}`);
         } catch (e) {
+          await rollbackArchive();
           setError(e.message || String(e));
           setErrorCode("");
           setPhase("error");

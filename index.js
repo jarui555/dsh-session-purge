@@ -19,6 +19,15 @@ import { fileURLToPath } from "node:url";
 /** Cordis 插件名 */
 export const name = "session-purge";
 
+const PLUGIN_VERSION = (() => {
+  try {
+    const manifest = fileURLToPath(new URL("./package.json", import.meta.url));
+    return JSON.parse(fs.readFileSync(manifest, "utf8")).version || "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+})();
+
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), ".dsh");
 const SESSIONS_DIR = path.join(DSH_HOME, "sessions");
 const STORAGE_DIR = path.join(DSH_HOME, "storages");
@@ -656,20 +665,67 @@ async function deleteViaRegistry(registry, sessionId) {
     }
     return { ok: true, deleted, descendants: Math.max(0, deleted.length - 1) };
   } catch (error) {
-    const text = `${error && error.name} ${error && error.code} ${errText(error)}`.toLowerCase();
-    const busy =
-      text.includes("release") ||
-      text.includes("owned") ||
-      text.includes("timeout") ||
-      text.includes("busy") ||
-      text.includes("lock") ||
-      text.includes("active");
-    return {
+    const name = String((error && error.name) || "");
+    const code = String((error && error.code) || "");
+    const message = errText(error);
+    const text = `${name} ${code} ${message}`.toLowerCase();
+    const fail = (outCode, httpStatus, friendly) => ({
       ok: false,
-      code: busy ? "session-busy" : "delete-failed",
-      error: `官方删除失败：${errText(error)}`,
+      code: outCode,
+      httpStatus,
+      error: friendly,
+      detail: message,
       deleted: [],
-    };
+    });
+    if (
+      name === "SessionAlreadyOwnedError" ||
+      text.includes("active write handle") ||
+      text.includes("already owned")
+    ) {
+      return fail(
+        "session-open",
+        409,
+        "这个会话还开着：当前窗口或另一个 DSH 进程正持有它的写入句柄。先关闭这个会话的标签页，或关闭占用它的另一个 DSH 窗口，再重新打开本菜单删除。",
+      );
+    }
+    if (
+      name === "WorkspaceSessionReleaseTimeoutError" ||
+      text.includes("release-timeout") ||
+      text.includes("release timeout") ||
+      text.includes("did not finish")
+    ) {
+      return fail(
+        "session-busy",
+        409,
+        "会话还在收尾，写入锁没有及时释放。等几秒再试；如果它正在跑任务，先停止任务。",
+      );
+    }
+    if (
+      name === "WorkspaceSessionDeleteOriginError" ||
+      text.includes("delete-origin") ||
+      text.includes("subagent")
+    ) {
+      return fail("delete-origin", 409, "这是子代理或侧会话，请到它的主会话执行删除。");
+    }
+    if (
+      name === "WorkspaceSessionDeleteUnsupportedError" ||
+      text.includes("delete-unsupported") ||
+      text.includes("delete_unsupported") ||
+      text.includes("not supported")
+    ) {
+      return fail("delete-unsupported", 501, "当前会话存储后端不支持永久删除。");
+    }
+    if (
+      name === "WorkspaceUnknownSessionError" ||
+      text.includes("unknown session") ||
+      text.includes("not found")
+    ) {
+      return fail("session-missing", 404, "会话已经不存在，刷新列表后再看。");
+    }
+    if (name === "WorkspaceSessionDeleteFailedError" || text.includes("delete-failed")) {
+      return fail("delete-failed", 500, "删除会话失败，根会话仍保留；刷新列表后重试。");
+    }
+    return fail("delete-failed", 500, `官方删除失败：${message}`);
   }
 }
 
@@ -912,22 +968,43 @@ export async function runPurge(body, services = {}) {
     };
   }
 
-  const archive = await archiveForPurge(registry, sessionId);
-  report.workspace.wasArchived = archive.wasArchived === true;
-  report.workspace.archivedFirst = archive.archivedFirst === true;
-  if (!archive.ok) {
-    report.workspace.status = "failed";
-    report.workspace.errors.push(archive.error);
-    return {
-      ...report,
-      code: archive.code,
-      error: archive.error,
-      httpStatus: archive.code === "session-active" ? 409 : 500,
-    };
+  const officialAvailable = typeof registry.deleteSession === "function";
+  let activityChecked = false;
+  if (officialAvailable && typeof services.checkActivity === "function") {
+    try {
+      const activity = await services.checkActivity(sessionId);
+      if (Array.isArray(activity) && activity.length > 0) {
+        const message = "会话仍在运行，先停止它的工作或切换到其他会话后再删除";
+        report.workspace.status = "failed";
+        report.workspace.errors.push(message);
+        return { ...report, code: "session-active", error: message, httpStatus: 409 };
+      }
+      activityChecked = true;
+    } catch {
+      activityChecked = false;
+    }
   }
-  report.workspace.status = "archived";
 
-  if (typeof registry.deleteSession === "function" && !archive.unknown) {
+  let archive = { ok: true, wasArchived: false, archivedFirst: false, unknown: false };
+  if (!officialAvailable || !activityChecked) {
+    archive = await archiveForPurge(registry, sessionId);
+    report.workspace.wasArchived = archive.wasArchived === true;
+    report.workspace.archivedFirst = archive.archivedFirst === true;
+    if (!archive.ok) {
+      report.workspace.status = "failed";
+      report.workspace.errors.push(archive.error);
+      return {
+        ...report,
+        code: archive.code,
+        error: archive.error,
+        httpStatus: archive.code === "session-active" ? 409 : 500,
+      };
+    }
+    report.workspace.status = "archived";
+  }
+
+  if (officialAvailable && !archive.unknown) {
+    report.workspace.mode = "deleteSession";
     const official = await deleteViaRegistry(registry, sessionId);
     if (!official.ok) {
       report.workspace.status = "failed";
@@ -946,11 +1023,11 @@ export async function runPurge(body, services = {}) {
         ...report,
         code: official.code,
         error: official.error,
-        httpStatus: official.code === "session-busy" ? 409 : 500,
+        detail: official.detail || "",
+        httpStatus: official.httpStatus || 500,
       };
     }
 
-    report.workspace.mode = "deleteSession";
     report.workspace.deleted = official.deleted;
     report.workspace.descendants = official.descendants;
 
@@ -1221,7 +1298,7 @@ export function apply(ctx) {
         at: new Date().toISOString(),
         pid: process.pid,
         node: process.versions.node,
-        version: "1.2.0",
+        version: PLUGIN_VERSION,
       }),
       "utf8",
     );
@@ -1237,6 +1314,10 @@ export function apply(ctx) {
       get storageDomain() {
         return typeof webCtx.get === "function" ? webCtx.get("storageDomain") : webCtx.storageDomain;
       },
+      checkActivity:
+        typeof webCtx.waterfall === "function"
+          ? (sessionId) => webCtx.waterfall("workspace/session-activity", { sessionId }, () => Promise.resolve([]))
+          : undefined,
     };
     const route = { kind: "prefix", path: API_PATH, handler: makeHandler(services) };
     webCtx.effect(() => webCtx.webServer.register(route), "dsh-session-purge: api route");
@@ -1248,6 +1329,7 @@ export default apply;
 export const __testing = {
   SESSIONS_DIR,
   PROJCACHE_DIR,
+  PLUGIN_VERSION,
   normalizeSessionId,
   locateSession,
   isDirectSessionDir,

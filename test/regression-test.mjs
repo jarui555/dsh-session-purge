@@ -144,6 +144,7 @@ function makeRegistry(activeIds = [], options = {}) {
       state.calls.push(`delete:${id}`);
       if (options.deleteFail) {
         const error = new Error(options.deleteFailMessage || "delete boom");
+        if (options.deleteFailName) error.name = options.deleteFailName;
         if (options.deleteFailCode) error.code = options.deleteFailCode;
         throw error;
       }
@@ -837,6 +838,131 @@ await test("0.4.0 descendant projection cache failure reports partial", async ()
   assert.equal(fs.existsSync(file), false);
   assert.equal(fs.existsSync(rootCache), false);
   assert.equal(fs.existsSync(childCache), true);
+});
+
+/* 26. 0.4.0：非破坏性活动检查通过时直接走 deleteSession，不写归档 */
+await test("0.4.0 activity check passes and deleteSession runs without archiving", async () => {
+  const id = "session-21212121-2121-4121-8121-212121212121";
+  const file = path.join(CWD, "activity-idle.txt");
+  touch(file);
+  const dir = writeSession(id, CWD, [{ name: "write", args: { file_path: file } }]);
+  const registry = makeRegistry([], { sessionId: id, deleteSession: true });
+  const out = await mod.runPurge(
+    { sessionId: id, deleteFiles: true, paths: [file] },
+    { workspaceRegistry: registry, storageDomain: {}, checkActivity: async () => [] },
+  );
+  assert.equal(out.ok, true, JSON.stringify(out.errors));
+  assert.deepEqual(registry.state.calls, [`delete:${id}`]);
+  assert.equal(out.workspace.archivedFirst, false);
+  assert.equal(out.workspace.wasArchived, false);
+  assert.equal(out.workspace.mode, "deleteSession");
+  assert.equal(fs.existsSync(dir), false);
+  assert.equal(fs.existsSync(file), false);
+});
+
+/* 27. 0.4.0：活动检查发现运行中会话 -> 409 零删盘，不调用 deleteSession */
+await test("0.4.0 activity check rejects running session with zero registry writes", async () => {
+  const id = "session-22222222-2222-4222-8222-222222222222";
+  const file = path.join(CWD, "activity-running.txt");
+  touch(file);
+  const dir = writeSession(id, CWD, [{ name: "write", args: { file_path: file } }]);
+  const registry = makeRegistry([], { sessionId: id, deleteSession: true });
+  const out = await mod.runPurge(
+    { sessionId: id, deleteFiles: true, paths: [file] },
+    { workspaceRegistry: registry, storageDomain: {}, checkActivity: async () => ["agent"] },
+  );
+  assert.equal(out.ok, false);
+  assert.equal(out.code, "session-active");
+  assert.equal(out.httpStatus, 409);
+  assert.deepEqual(registry.state.calls, []);
+  assert.equal(out.workspace.deleted.length, 0);
+  assert.equal(fs.existsSync(file), true);
+  assert.equal(fs.existsSync(dir), true);
+});
+
+/* 28. 0.4.0：会话仍被打开的标签页/另一个进程持有写句柄 -> 中文指引，零删盘 */
+await test("0.4.0 active write handle maps to session-open with actionable guidance", async () => {
+  const id = "session-23232323-2323-4323-8323-232323232323";
+  const file = path.join(CWD, "owned-handle.txt");
+  touch(file);
+  const dir = writeSession(id, CWD, [{ name: "write", args: { file_path: file } }]);
+  const registry = makeRegistry([], {
+    sessionId: id,
+    deleteSession: true,
+    deleteFail: true,
+    deleteFailName: "SessionAlreadyOwnedError",
+    deleteFailMessage: `session "${id}" is already owned by an active write handle`,
+  });
+  const out = await mod.runPurge(
+    { sessionId: id, deleteFiles: true, paths: [file] },
+    { workspaceRegistry: registry, storageDomain: {}, checkActivity: async () => [] },
+  );
+  assert.equal(out.ok, false);
+  assert.equal(out.code, "session-open");
+  assert.equal(out.httpStatus, 409);
+  assert.equal(out.error.includes("会话还开着"), true);
+  assert.equal(out.error.includes("标签页"), true);
+  assert.equal(out.detail.includes("active write handle"), true);
+  assert.equal(out.workspace.status, "failed");
+  assert.deepEqual(registry.state.calls, [`delete:${id}`]);
+  assert.equal(fs.existsSync(file), true);
+  assert.equal(fs.existsSync(dir), true);
+  assert.equal(out.workspace.deleted.length, 0);
+});
+
+/* 29. 0.4.0：活动检查接口异常时回退归档检查，再走 deleteSession */
+await test("0.4.0 activity check failure falls back to archive then deleteSession", async () => {
+  const id = "session-24242424-2424-4424-8424-242424242424";
+  const file = path.join(CWD, "activity-fallback.txt");
+  touch(file);
+  writeSession(id, CWD, [{ name: "write", args: { file_path: file } }]);
+  const registry = makeRegistry([], { sessionId: id, deleteSession: true });
+  const out = await mod.runPurge(
+    { sessionId: id, deleteFiles: true, paths: [file] },
+    {
+      workspaceRegistry: registry,
+      storageDomain: {},
+      checkActivity: async () => {
+        throw new Error("activity waterfall unavailable");
+      },
+    },
+  );
+  assert.equal(out.ok, true, JSON.stringify(out.errors));
+  assert.deepEqual(registry.state.calls, [`archive:${id}`, `delete:${id}`]);
+  assert.equal(out.workspace.archivedFirst, true);
+  assert.equal(fs.existsSync(file), false);
+});
+
+/* 30. 0.4.0：存储后端不支持永久删除 -> 501，根会话保留 */
+await test("0.4.0 unsupported backend maps to delete-unsupported", async () => {
+  const id = "session-25252525-2525-4525-8525-252525252525";
+  const file = path.join(CWD, "unsupported-backend.txt");
+  touch(file);
+  const dir = writeSession(id, CWD, [{ name: "write", args: { file_path: file } }]);
+  const registry = makeRegistry([], {
+    sessionId: id,
+    deleteSession: true,
+    deleteFail: true,
+    deleteFailName: "WorkspaceSessionDeleteUnsupportedError",
+    deleteFailMessage: "session persistence does not support delete",
+  });
+  const out = await mod.runPurge(
+    { sessionId: id, deleteFiles: true, paths: [file] },
+    { workspaceRegistry: registry, storageDomain: {}, checkActivity: async () => [] },
+  );
+  assert.equal(out.ok, false);
+  assert.equal(out.code, "delete-unsupported");
+  assert.equal(out.httpStatus, 501);
+  assert.equal(out.error.includes("不支持永久删除"), true);
+  assert.equal(fs.existsSync(file), true);
+  assert.equal(fs.existsSync(dir), true);
+});
+
+/* 31. 插件版本号来自 package.json，不再写死旧版本 */
+await test("plugin version matches package.json", async () => {
+  const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.equal(__testing.PLUGIN_VERSION, pkg.version);
+  assert.equal(/^\d+\.\d+\.\d+$/.test(pkg.version), true);
 });
 
 const failed = results.filter((item) => !item.ok);

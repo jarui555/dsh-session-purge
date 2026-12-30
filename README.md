@@ -35,7 +35,7 @@ DSH 自带的「归档」只是把会话从侧栏藏起来：聊天记录还躺�
 - **会话 ID 严格校验**：只接受 `session-<uuid>` 或裸 UUID，拒绝 `.`、`..`、路径分隔符与任意非 UUID 输入；只定位 `sessions/<bucket>/<id>` 的直接子目录，符号链接目录直接拒绝。
 - **路径白名单校验**：删除请求里的每个路径必须命中会话产物清单；显式目录目标拒绝；工作目录外文件需显式允许；工作目录内文件逐个校验父目录真实路径，阻断 junction / symlink 逃逸。
 - **走 Host 官方服务**：`0.4.0-rc.2` 起优先调用 `workspaceRegistry.deleteSession(id)`，由官方处理会话历史、子代理与侧会话、header 索引、工作区/归档/置顶引用；旧版 DSH 回退到 `archiveSession` + `unpinSession` + `detachSession` + `unarchiveSession`。投影缓存统一通过 `storageDomain` 的 `session_projcache` 表删除，不再直接改 `workspace.json`。
-- **运行中会话保护**：未归档会话先调用 `workspaceRegistry.archiveSession(id)`（不带 `stopActivity`），会话仍在运行时归档抛 `workspace/session-active`，立即中止，零删盘。
+- **运行中会话保护**：0.4.0 先做非破坏性活动检查 `waterfall("workspace/session-activity")`，会话仍在运行时直接 409 中止，不写归档、不删盘；旧版 DSH 与活动检查不可用时回退 `archiveSession(id)`（不带 `stopActivity`），运行中抛 `workspace/session-active`，失败回滚归档。
 - **多会话投影缓存清理**：官方 `deleteSession` 返回的根会话与子会话/侧会话 id 逐个清理投影缓存，报告 `projcache.items` 记录每一条结果。
 - **多帧 zstd 解析**：按 zstd 帧结构遍历帧边界，逐帧解压；尾部截断帧、坏帧、坏 JSON 行都会进入 `warnings`，不静默丢弃。
 - **工具调用识别**：覆盖 `write` / `edit` / `apply_patch`（Add / Update / Delete / Move to）/ `present`，结合 `tool/result` 的 `isError` 跳过失败调用；Windows 下路径键大小写不敏感去重。
@@ -74,11 +74,14 @@ dsh plugin --profile desktop add link:<仓库绝对路径>
 ### DSH 0.4.0-rc.2 及以上（检测到 `deleteSession`）
 
 ```text
-① workspaceRegistry.archiveSession(id)
-   会话仍在运行时抛 workspace/session-active，立即中止，零删盘
+① 非破坏性活动检查 waterfall("workspace/session-activity", { sessionId: id })
+   会话仍在运行时直接 409 session-active，不写归档、不删盘
+   检查接口不可用时回退 workspaceRegistry.archiveSession(id)，失败时回滚归档
 ② workspaceRegistry.deleteSession(id)
    官方删除根会话、子代理与侧会话、header 索引、工作区/归档/置顶引用
-   返回已删除 id 列表（根会话在前）；失败时回滚第 ① 步归档
+   返回已删除 id 列表（根会话在前）
+   会话仍被当前窗口或其它进程打开时抛 SessionAlreadyOwnedError → session-open 409，零删盘
+   释放超时 → session-busy 409；存储层失败 → delete-failed 500，根会话保留
 ③ 复核根会话目录已消失，复核工作区无残留引用
 ④ 删除勾选的文件（仅根会话记录中识别到的普通文件）
 ⑤ 对返回的每个 id 调 storageDomain.get("session_projcache").table("sessions").delete(id)
@@ -153,9 +156,12 @@ workspaceRegistry 的 sessionIds / archivedSessionIds / pinnedSessionIds
 | `session-missing` | 404 | 会话目录不存在 |
 | `log-missing` | 404 | 会话日志缺失 |
 | `log-unreadable` | 422 | 日志超过 512 MiB、zstd 帧损坏或读取失败 |
-| `session-active` | 409 | 会话仍在运行，归档被拒 |
-| `session-busy` | 409 | `deleteSession` 时子会话仍被其它进程持有或释放超时；已回滚归档，零删盘 |
-| `delete-failed` | 500 | `deleteSession` 失败或未确认删除根会话；已尝试回滚归档 |
+| `session-active` | 409 | 会话仍在运行，活动检查或归档检查拒绝；零删盘 |
+| `session-open` | 409 | 会话仍被当前窗口的打开标签页或另一个 DSH 进程持有写入句柄；关闭会话标签页或占用它的窗口后重试 |
+| `session-busy` | 409 | `deleteSession` 停止会话后，写入锁在等待窗口内没有释放；零删盘 |
+| `delete-origin` | 409 | 目标是子代理或侧会话，需到主会话执行删除 |
+| `delete-unsupported` | 501 | 当前会话存储后端不支持永久删除 |
+| `delete-failed` | 500 | `deleteSession` 存储层失败或未确认删除根会话；根会话保留 |
 | `workspace-service-missing` | 503 | Host 未提供 `workspaceRegistry` |
 | `archive-failed` / `archive-unavailable` | 500 | 归档失败或归档接口不可用 |
 | `partial` | 200 | 会话目录已删除，但文件、工作区或投影缓存存在未完成项 |
@@ -215,7 +221,7 @@ node --check client.js
 node test/regression-test.mjs
 ```
 
-隔离回归测试使用临时 `DSH_HOME`，不会触碰真实会话。当前覆盖 **25 项**：非法会话 ID、目标目录定位、空 `paths`、缺省 `paths`、清单外路径、外部路径开关、目录目标、junction 逃逸、活动会话中止、旧版工作区与投影缓存服务调用、`apply_patch` 与失败工具结果、多帧 zstd 与截断尾帧、投影缓存失败、工作区 detach 失败、HTTP 防护头、默认跳过外部文件、缺失工作区服务、目录删除失败回滚归档、日志缺失与目录缺失区分，以及 0.4.0 的 6 项：`deleteSession` 清理根会话与子会话、失败回滚且零删文件、持有者占用返回 409 并回滚、活动会话不调用 `deleteSession`、未确认删除根会话判失败、子会话投影缓存失败转 `partial`。
+隔离回归测试使用临时 `DSH_HOME`，不会触碰真实会话。当前覆盖 **31 项**：非法会话 ID、目标目录定位、空 `paths`、缺省 `paths`、清单外路径、外部路径开关、目录目标、junction 逃逸、活动会话中止、旧版工作区与投影缓存服务调用、`apply_patch` 与失败工具结果、多帧 zstd 与截断尾帧、投影缓存失败、工作区 detach 失败、HTTP 防护头、默认跳过外部文件、缺失工作区服务、目录删除失败回滚归档、日志缺失与目录缺失区分，以及 0.4.0 的 12 项：`deleteSession` 清理根会话与子会话、失败回滚且零删文件、释放超时返回 409 并回滚、活动会话不调用 `deleteSession`、未确认删除根会话判失败、子会话投影缓存失败转 `partial`、活动检查通过时不写归档、活动检查拒绝运行中会话、写入句柄占用映射 `session-open` 并给出中文指引、活动检查异常回退归档检查、存储后端不支持返回 501、插件版本号与 `package.json` 一致。
 
 宿主端是否装载：
 

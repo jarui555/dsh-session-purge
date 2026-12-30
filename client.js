@@ -1,5 +1,5 @@
 /**
- * dsh-session-purge —— 客户端插件（DSH 0.3.0 版）
+ * dsh-session-purge —— 客户端插件（DSH 0.3.0-rc.5 至 0.4.0-rc.2）
  *
  * 两个落点：
  *   ctx.contextMenus.register({ target: "session" })  → 会话右键菜单新增一行
@@ -364,12 +364,15 @@ window.__ModuleLoader__.load({
       } else if (phase === "error") {
         const gone = errorCode === "session-missing";
         const logMissing = errorCode === "log-missing";
+        const sessionOpen = errorCode === "session-open";
+        const sessionBusy = errorCode === "session-busy";
+        const warn = logMissing || sessionOpen || sessionBusy;
         body = h(
           "div",
           {
             style: {
-              background: gone ? "#EAF7F1" : logMissing ? C.warnBg : C.dangerBg,
-              border: `1px solid ${gone ? C.ok : logMissing ? C.warn : C.danger}`,
+              background: gone ? "#EAF7F1" : warn ? C.warnBg : C.dangerBg,
+              border: `1px solid ${gone ? C.ok : warn ? C.warn : C.danger}`,
               borderRadius: 8,
               padding: "10px 12px",
               fontSize: 12,
@@ -380,8 +383,16 @@ window.__ModuleLoader__.load({
           },
           h(
             "div",
-            { style: { fontWeight: 600, color: gone ? C.ok : logMissing ? C.warn : C.danger, marginBottom: 4 } },
-            gone ? "会话目录已不存在" : logMissing ? "会话日志缺失" : "出错了",
+            { style: { fontWeight: 600, color: gone ? C.ok : warn ? C.warn : C.danger, marginBottom: 4 } },
+            gone
+              ? "会话目录已不存在"
+              : sessionOpen
+                ? "会话还开着"
+                : sessionBusy
+                  ? "会话还在收尾"
+                  : logMissing
+                    ? "会话日志缺失"
+                    : "出错了",
           ),
           gone
             ? h(

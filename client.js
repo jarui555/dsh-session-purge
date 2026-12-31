@@ -36,24 +36,6 @@ window.__ModuleLoader__.load({
       return null;
     }
 
-    /** 可选服务：不写进 inject，缺失时返回 null，不影响插件在旧版 DSH 激活 */
-    function optionalSvc(name) {
-      try {
-        if (hostCtx && typeof hostCtx.get === "function") {
-          const value = hostCtx.get(name);
-          if (value) return value;
-        }
-      } catch {
-        /* 服务未就绪 */
-      }
-      try {
-        if (hostCtx && hostCtx[name]) return hostCtx[name];
-      } catch {
-        /* 服务未就绪 */
-      }
-      return null;
-    }
-
     const C = {
       text: "#1a1a1a",
       muted: "#6b6b6b",
@@ -275,12 +257,12 @@ window.__ModuleLoader__.load({
        * 归档态同时让 recentViews 放弃该会话，等引用计数归零后再让 Host 删除。
        */
       const releaseUiHold = async () => {
-        const uiWs = optionalSvc("uiWorkspace");
+        const uiWs = svc("uiWorkspace");
         const ws = uiWs || svc("workspaces");
         if (!ws || typeof ws.archiveSession !== "function") return { archivedByUs: false };
         let already = false;
+        const workspaces = svc("workspaces");
         try {
-          const workspaces = svc("workspaces");
           const snapshot = workspaces && workspaces.list && workspaces.list.getSnapshot
             ? workspaces.list.getSnapshot()
             : null;
@@ -289,9 +271,22 @@ window.__ModuleLoader__.load({
           already = false;
         }
         await ws.archiveSession(sessionId);
+        // 等客户端工作区快照收到归档状态：recentViews 只有在看到归档后才会释放该会话引用
+        if (workspaces && workspaces.list && workspaces.list.getSnapshot) {
+          const archiveDeadline = Date.now() + 1500;
+          while (Date.now() < archiveDeadline) {
+            try {
+              const snapshot = workspaces.list.getSnapshot();
+              if (snapshot && Array.isArray(snapshot.archivedSessionIds) && snapshot.archivedSessionIds.includes(sessionId)) break;
+            } catch {
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 40));
+          }
+        }
         const ss = svc("sessions");
         if (ss && typeof ss.retainInfo === "function") {
-          const deadline = Date.now() + 800;
+          const deadline = Date.now() + 2000;
           while (Date.now() < deadline) {
             try {
               const info = ss.retainInfo(sessionId).getSnapshot();
@@ -338,7 +333,7 @@ window.__ModuleLoader__.load({
           if (!archivedByUs) return;
           archivedByUs = false;
           try {
-            const uiWs = optionalSvc("uiWorkspace");
+            const uiWs = svc("uiWorkspace");
             const ws = uiWs || svc("workspaces");
             if (ws && typeof ws.unarchiveSession === "function") await ws.unarchiveSession(sessionId);
             await refreshSessionList();
@@ -362,17 +357,30 @@ window.__ModuleLoader__.load({
             paths: deleteFiles ? Array.from(picked) : [],
           };
           let r = null;
-          for (let attempt = 0; attempt < 3; attempt++) {
+          for (let attempt = 0; attempt < 6; attempt++) {
             r = await api("/purge", { method: "POST", body: JSON.stringify(body) });
-            if (r && r.code === "session-open" && attempt < 2) {
-              await new Promise((resolve) => setTimeout(resolve, 200));
+            if (r && r.code === "session-open" && attempt < 5) {
+              await new Promise((resolve) => setTimeout(resolve, 300));
               continue;
             }
             break;
           }
           if (!r.ok && !r.partial) {
             await rollbackArchive();
-            setError(r.error || "删除失败");
+            let message = r.error || "删除失败";
+            if (r.code === "session-open") {
+              try {
+                const ss = svc("sessions");
+                const info = ss && typeof ss.retainInfo === "function" ? ss.retainInfo(sessionId).getSnapshot() : null;
+                if (info && info.referenceCount > 0) {
+                  const sources = Object.keys(info.retainedBy || {}).filter((key) => info.retainedBy[key] > 0).join("、");
+                  message += `（当前窗口仍有 ${info.referenceCount} 个会话引用${sources ? `：${sources}` : ""}）`;
+                }
+              } catch {
+                /* 诊断信息读取失败时保留原始错误 */
+              }
+            }
+            setError(message);
             setErrorCode(r.code || "");
             setReport(r.report || null);
             setPhase("error");
@@ -1105,8 +1113,8 @@ window.__ModuleLoader__.load({
     exports.name = "dsh-session-purge";
 
     // contextMenus 提供会话菜单注册表；workspaces / sessions 用于归档与刷列表；
-    // slots 用于 shell.overlay 弹窗。任一缺失则插件不激活。
-    exports.inject = ["slots", "contextMenus", "workspaces", "sessions"];
+    // uiWorkspace 用于在删除当前打开的会话前清空主视图、释放写句柄；slots 用于 shell.overlay 弹窗。
+    exports.inject = ["slots", "contextMenus", "workspaces", "sessions", "uiWorkspace"];
 
     exports.apply = (ctx) => {
       hostCtx = ctx;

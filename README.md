@@ -35,7 +35,7 @@ DSH 自带的「归档」只是把会话从侧栏藏起来：聊天记录还躺�
 - **会话 ID 严格校验**：只接受 `session-<uuid>` 或裸 UUID，拒绝 `.`、`..`、路径分隔符与任意非 UUID 输入；只定位 `sessions/<bucket>/<id>` 的直接子目录，符号链接目录直接拒绝。
 - **路径白名单校验**：删除请求里的每个路径必须命中会话产物清单；显式目录目标拒绝；工作目录外文件需显式允许；工作目录内文件逐个校验父目录真实路径，阻断 junction / symlink 逃逸。
 - **走 Host 官方服务**：`0.4.0-rc.2` 起优先调用 `workspaceRegistry.deleteSession(id)`，由官方处理会话历史、子代理与侧会话、header 索引、工作区/归档/置顶引用；旧版 DSH 回退到 `archiveSession` + `unpinSession` + `detachSession` + `unarchiveSession`。投影缓存统一通过 `storageDomain` 的 `session_projcache` 表删除，不再直接改 `workspace.json`。
-- **打开中的会话也能删**：0.4.0 客户端在调用 Host 前用 `uiWorkspace.archiveSession(id)` 归档并清空主视图，等 `sessions.retainInfo(id).referenceCount` 归零释放写句柄；Host 仍返回 `session-open` 时自动重试 3 次（间隔 200ms）。最终失败且归档由本插件发起时自动 `unarchiveSession` 恢复。另一个 DSH 进程占用写锁时仍显示「会话还开着」并提示关闭占用它的窗口。
+- **打开中的会话也能删**：客户端把 `uiWorkspace` 写进 `exports.inject`，在调用 Host 前用 `uiWorkspace.archiveSession(id)` 归档并清空主视图；等客户端工作区快照收到归档态（最多 1500ms），再等 `sessions.retainInfo(id).referenceCount` 归零（最多 2000ms）释放写句柄。Host 仍返回 `session-open` 时自动重试 6 次（间隔 300ms）。最终失败且归档由本插件发起时自动 `unarchiveSession` 恢复，并在弹窗附上当前窗口剩余的引用来源。另一个 DSH 进程占用写锁时仍显示「会话还开着」并提示关闭占用它的窗口。
 - **运行中会话保护**：0.4.0 先做非破坏性活动检查 `waterfall("workspace/session-activity")`，会话仍在运行时直接 409 中止，不写归档、不删盘；旧版 DSH 与活动检查不可用时回退 `archiveSession(id)`（不带 `stopActivity`），运行中抛 `workspace/session-active`，失败回滚归档。
 - **多会话投影缓存清理**：官方 `deleteSession` 返回的根会话与子会话/侧会话 id 逐个清理投影缓存，报告 `projcache.items` 记录每一条结果。
 - **多帧 zstd 解析**：按 zstd 帧结构遍历帧边界，逐帧解压；尾部截断帧、坏帧、坏 JSON 行都会进入 `warnings`，不静默丢弃。
@@ -76,9 +76,9 @@ dsh plugin --profile desktop add link:<仓库绝对路径>
 
 客户端准备：
 
-- 调用 `uiWorkspace.archiveSession(id)`：目标为当前主视图时清空选择并释放 `mainView` 引用；归档态同时让 `recentViews` 放弃该会话。
-- 轮询 `sessions.retainInfo(id).getSnapshot().referenceCount` 直到归零（最多 800ms），让当前窗口的写句柄先释放。
-- Host 返回 `session-open` 时自动重试，最多 3 次、每次间隔 200ms。
+- 通过声明式注入的 `uiWorkspace` 调用 `archiveSession(id)`：目标为当前主视图时清空选择并释放 `mainView` 引用；归档态同时让 `recentViews` 放弃该会话。
+- 先等 `workspaces.list.getSnapshot().archivedSessionIds` 收到该 id（最多 1500ms），再轮询 `sessions.retainInfo(id).getSnapshot().referenceCount` 直到归零（最多 2000ms），让当前窗口的写句柄先释放。
+- Host 返回 `session-open` 时自动重试，最多 6 次、每次间隔 300ms。
 - 最终删除失败且归档由本插件发起时，调用 `unarchiveSession(id)` 回滚归档并刷新列表。
 
 Host 执行：

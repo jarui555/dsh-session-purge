@@ -131,6 +131,8 @@ window.__ModuleLoader__.load({
       write: "新建/覆盖",
       edit: "修改",
       present: "交付",
+      scan: "会话期间新增（命令/扫描）",
+      "scan-dir": "会话期间新建的目录（整目录删除）",
     };
 
     function PurgeDialog() {
@@ -172,7 +174,7 @@ window.__ModuleLoader__.load({
               return;
             }
             setData(r);
-            setPicked(new Set((r.artifacts || []).filter((a) => a.deletable).map((a) => a.path)));
+            setPicked(new Set((r.artifacts || []).filter((a) => a.deletable && a.created !== false).map((a) => a.path)));
             setPhase("ready");
           })
           .catch((e) => {
@@ -445,7 +447,7 @@ window.__ModuleLoader__.load({
         h(
           "div",
           { style: { marginTop: 4 } },
-          "文件清单来自会话工具调用记录：write、edit、apply_patch 与 present 会纳入；shell 重定向、MCP 与子代理独立会话不在清单内。",
+                "文件清单来自工具调用与目录扫描：write、edit、apply_patch、present 与子代理会话产物会纳入；出现命令、MCP、子代理调用时扫描工作目录中会话期间新增的文件与目录。命令写到工作目录之外的文件不在清单内。",
         ),
       );
 
@@ -657,6 +659,8 @@ window.__ModuleLoader__.load({
         const existing = artifacts.filter((a) => a.deletable);
         const gone = artifacts.filter((a) => !a.exists).length;
         const dirs = artifacts.filter((a) => a.isDir).length;
+        const createdCount = existing.filter((a) => a.created !== false).length;
+        const preExisting = existing.length - createdCount;
         const allChecked = existing.length > 0 && picked.size === existing.length;
 
         body = h(
@@ -682,6 +686,11 @@ window.__ModuleLoader__.load({
             h("div", { style: { fontFamily: "ui-monospace, Menlo, Consolas, monospace" } }, (session && session.cwd) || "（未知）"),
             h("div", { style: { color: C.muted, marginTop: 6 } }, "会话日志"),
             h("div", null, `${session ? session.recordCount : 0} 条记录 · ${fmtSize(session ? session.logSize : 0)}`),
+            h(
+              "div",
+              { style: { color: C.muted, marginTop: 6 } },
+              `文件候选：${existing.length} 个可删；默认勾选 ${createdCount} 个会话期间新增${preExisting > 0 ? `，${preExisting} 个为已有文件仅被修改，默认不勾选` : ""}`,
+            ),
           ),
 
           data && data.warnings && data.warnings.length
@@ -702,6 +711,26 @@ window.__ModuleLoader__.load({
                 },
                 h("div", { style: { fontWeight: 600, color: C.warn, marginBottom: 2 } }, "会话日志解析提示"),
                 data.warnings.map((warning, index) => h("div", { key: index }, warning)),
+              )
+            : null,
+
+          data && data.notices && data.notices.length
+            ? h(
+                "div",
+                {
+                  style: {
+                    background: C.soft,
+                    border: `1px solid ${C.border}`,
+                    borderRadius: 8,
+                    padding: "8px 10px",
+                    marginBottom: 10,
+                    fontSize: 11,
+                    lineHeight: 1.7,
+                    color: C.text,
+                    wordBreak: "break-all",
+                  },
+                },
+                data.notices.map((notice, index) => h("div", { key: index }, notice)),
               )
             : null,
 
@@ -889,6 +918,9 @@ window.__ModuleLoader__.load({
                         "div",
                         { style: { color: C.muted, fontSize: 10, marginTop: 1 } },
                         `${ACTION_LABEL[a.action] || a.action} · ${fmtSize(a.size)}`,
+                        a.isDir && typeof a.fileCount === "number" ? ` · ${a.fileCount} 个文件` : "",
+                        a.created === false ? " · 已有文件，默认不勾选" : "",
+                        a.source === "subagent" ? " · 来自子会话" : "",
                         outsidePaths.has(a.path) ? " · 工作目录外" : "",
                       ),
                     ),

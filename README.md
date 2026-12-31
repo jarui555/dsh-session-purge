@@ -31,15 +31,19 @@ DSH 自带的「归档」只是把会话从侧栏藏起来：聊天记录还躺�
 
 ## 特性
 
-- **显式选择文件**：弹窗列出本次会话识别到的产物，默认只勾选工作目录内可删除的普通文件；全部不勾选时只清理会话，文件全部保留。
+- **显式选择文件**：弹窗列出本次会话识别到的产物；默认只勾选会话期间新建的文件与目录，修改已有文件默认不勾选（会明确标注），全部不勾选时只清理会话。
 - **会话 ID 严格校验**：只接受 `session-<uuid>` 或裸 UUID，拒绝 `.`、`..`、路径分隔符与任意非 UUID 输入；只定位 `sessions/<bucket>/<id>` 的直接子目录，符号链接目录直接拒绝。
-- **路径白名单校验**：删除请求里的每个路径必须命中会话产物清单；显式目录目标拒绝；工作目录外文件需显式允许；工作目录内文件逐个校验父目录真实路径，阻断 junction / symlink 逃逸。
+- **路径白名单校验**：删除请求里的每个路径必须命中会话产物清单；显式目录目标只接受扫描阶段确认「会话期间新建」的目录并整目录删除，其余目录拒绝；工作目录外文件需显式允许；工作目录内文件与目录逐个校验父目录真实路径，阻断 junction / symlink 逃逸。
 - **走 Host 官方服务**：`0.4.0-rc.2` 起优先调用 `workspaceRegistry.deleteSession(id)`，由官方处理会话历史、子代理与侧会话、header 索引、工作区/归档/置顶引用；旧版 DSH 回退到 `archiveSession` + `unpinSession` + `detachSession` + `unarchiveSession`。投影缓存统一通过 `storageDomain` 的 `session_projcache` 表删除，不再直接改 `workspace.json`。
 - **打开中的会话也能删**：客户端把 `uiWorkspace` 写进 `exports.inject`，在调用 Host 前用 `uiWorkspace.archiveSession(id)` 归档并清空主视图；等客户端工作区快照收到归档态（最多 1500ms），再等 `sessions.retainInfo(id).referenceCount` 归零（最多 2000ms）释放写句柄。Host 仍返回 `session-open` 时自动重试 6 次（间隔 300ms）。最终失败且归档由本插件发起时自动 `unarchiveSession` 恢复，并在弹窗附上当前窗口剩余的引用来源。另一个 DSH 进程占用写锁时仍显示「会话还开着」并提示关闭占用它的窗口。
 - **运行中会话保护**：0.4.0 先做非破坏性活动检查 `waterfall("workspace/session-activity")`，会话仍在运行时直接 409 中止，不写归档、不删盘；旧版 DSH 与活动检查不可用时回退 `archiveSession(id)`（不带 `stopActivity`），运行中抛 `workspace/session-active`，失败回滚归档。
 - **多会话投影缓存清理**：官方 `deleteSession` 返回的根会话与子会话/侧会话 id 逐个清理投影缓存，报告 `projcache.items` 记录每一条结果。
 - **多帧 zstd 解析**：按 zstd 帧结构遍历帧边界，逐帧解压；尾部截断帧、坏帧、坏 JSON 行都会进入 `warnings`，不静默丢弃。
-- **工具调用识别**：覆盖 `write` / `edit` / `apply_patch`（Add / Update / Delete / Move to）/ `present`，结合 `tool/result` 的 `isError` 跳过失败调用；Windows 下路径键大小写不敏感去重。
+- **直接工具识别**：覆盖 `write` / `edit` / `apply_patch`（Add / Update / Delete / Move to）/ `present`，结合 `tool/result` 的 `isError` 跳过失败调用；Windows 下路径键大小写不敏感去重。
+- **子代理产物合并**：递归读取 `parentSession` 指向当前会话、`origin` 为 `subagent` 或 `side` 的后代会话日志，把其中的直接文件工具产物合并进清单并标注来源子会话。
+- **命令/MCP 产物补齐**：检测到 `pwsh` / `bash` / `cua_run_code` / `mcp__*` / 子代理调用时，扫描工作目录中会话期间新建的普通文件与新建目录；新建目录作为一个整目录候选列出（显示文件数与总大小），不逐文件展开。扫描上限 20000 项 / 5000 个文件，达到上限会写入 `notices`。
+- **已有文件保护**：通过文件创建时间与会话 `createdAt` 对比，修改已有文件时 `created=false`，默认不勾选；用户显式勾选后仍可删除。
+- **空目录回收**：删除文件后回收父级空目录；扫描到的会话期间新建目录整目录删除。
 - **真实状态报告**：只有会话目录已删除、工作区状态已更新、投影缓存已清理、文件无失败、解析无告警时 `ok` 才为 `true`；部分失败返回 `ok: false, partial: true` 并列出未完成项。
 - **HTTP 防护**：仅回环直连、校验 `Host`、拒绝转发头、校验 `Origin` / `Sec-Fetch-Site`、POST 要求 `Content-Type: application/json` 与自定义头 `X-DSH-Session-Purge: 1`。
 - **可访问弹窗**：`role="dialog"`、`aria-modal`、焦点陷阱、`Escape` 关闭、打开后自动聚焦。
@@ -93,7 +97,7 @@ Host 执行：
    会话仍被当前窗口或其它进程打开时抛 SessionAlreadyOwnedError → session-open 409，零删盘
    释放超时 → session-busy 409；存储层失败 → delete-failed 500，根会话保留
 ③ 复核根会话目录已消失，复核工作区无残留引用
-④ 删除勾选的文件（仅根会话记录中识别到的普通文件）
+④ 删除勾选的产物：普通文件 unlink；扫描确认的新建目录整目录 rm；随后回收父级空目录
 ⑤ 对返回的每个 id 调 storageDomain.get("session_projcache").table("sessions").delete(id)
 ⑥ sessions.refresh() 刷新客户端列表
 ```
@@ -125,7 +129,7 @@ workspaceRegistry 的 sessionIds / archivedSessionIds / pinnedSessionIds
 
 ### 产物识别来源
 
-会话日志 `session.v4.jsonl.zstd` 里的 `tool/call` 事件：
+根会话日志 `session.v4.jsonl.zstd` 里的 `tool/call` 事件：
 
 | 工具名 | 识别内容 |
 | :--- | :--- |
@@ -136,7 +140,20 @@ workspaceRegistry 的 sessionIds / archivedSessionIds / pinnedSessionIds
 
 同一路径只保留最早一次动作，并标注「新建/覆盖 · 修改 · 交付」。工具结果 `isError: true` 或带 `error` 字段的调用不计入产物。
 
-**清单边界**：shell 重定向、MCP 工具、子代理独立会话、未写入会话日志的外部进程改动不在清单内；目录目标不删除；已不存在的文件记为跳过。
+补充来源：
+
+| 来源 | 识别方式 | 标记 |
+| :--- | :--- | :--- |
+| 子代理 / 侧会话 | 读取 `parentSession` 链上 `origin` 为 `subagent` / `side` 的子会话日志，合并直接文件工具产物 | `source=subagent`，`sessionId` 为子会话 id |
+| 命令 / MCP / `cua_run_code` 产物 | 出现这类调用时扫描 cwd，把 `birthtimeMs >= createdAt - 10s` 的新建普通文件列入清单 | `action=scan`、`source=scan`、`created=true` |
+| 命令新建目录 | 扫描 cwd 中会话期间新建的目录，整目录作为一个候选，显示文件数与总大小 | `action=scan-dir`、`isDir=true`、`deletable=true` |
+
+**清单边界**：
+
+- 命令写到工作目录之外的文件不会被扫描；子代理在 cwd 之外用命令写出的文件也不在清单内。
+- 扫描排除 `.git`、`node_modules`、`.venv`、`venv`、`__pycache__`、`.cache`、`.dsh`。
+- 修改已有文件（`created=false`）默认不勾选；删除它会移除原文件，不会恢复会话前内容。
+- 已不存在的文件记为跳过；符号链接只删除链接本身。
 
 ---
 
@@ -149,11 +166,12 @@ workspaceRegistry 的 sessionIds / archivedSessionIds / pinnedSessionIds
 | `ok` | 全部成功且无告警才为 `true` |
 | `partial` | 会话目录已删除，但文件、工作区或投影缓存存在未完成项 |
 | `code` / `error` | 失败时的机器码与说明 |
-| `files` | `removed` / `failed` / `skipped` 三个列表 |
+| `files` | `removed` / `failed` / `skipped` / `dirsRemoved` 四个列表 |
 | `sessionDir` | 会话目录清理状态 |
 | `projcache` | 投影缓存清理状态；`items[]` 记录每个 id 的 `status` / `removed` / `path` / `error` |
 | `workspace` | `mode`（`deleteSession` 或 `archive-manual`）、`status`、`deleted[]`、`descendants`、归档/detach/取消置顶/取消归档与回滚状态 |
 | `warnings` / `errors` | 日志解析告警与执行错误 |
+| `notices` | 命令/MCP/子代理扫描范围与上限提示，不计入失败 |
 
 客户端只在 `report.ok === true` 时显示绿色「已删除」；`partial` 显示橙色「部分完成」并列出未完成项。
 
@@ -231,7 +249,7 @@ node --check client.js
 node test/regression-test.mjs
 ```
 
-隔离回归测试使用临时 `DSH_HOME`，不会触碰真实会话。当前覆盖 **31 项**：非法会话 ID、目标目录定位、空 `paths`、缺省 `paths`、清单外路径、外部路径开关、目录目标、junction 逃逸、活动会话中止、旧版工作区与投影缓存服务调用、`apply_patch` 与失败工具结果、多帧 zstd 与截断尾帧、投影缓存失败、工作区 detach 失败、HTTP 防护头、默认跳过外部文件、缺失工作区服务、目录删除失败回滚归档、日志缺失与目录缺失区分，以及 0.4.0 的 12 项：`deleteSession` 清理根会话与子会话、失败回滚且零删文件、释放超时返回 409 并回滚、活动会话不调用 `deleteSession`、未确认删除根会话判失败、子会话投影缓存失败转 `partial`、活动检查通过时不写归档、活动检查拒绝运行中会话、写入句柄占用映射 `session-open` 并给出中文指引、活动检查异常回退归档检查、存储后端不支持返回 501、插件版本号与 `package.json` 一致。
+隔离回归测试使用临时 `DSH_HOME`，不会触碰真实会话。当前覆盖 **35 项**：非法会话 ID、目标目录定位、空 `paths`、缺省 `paths`、清单外路径、外部路径开关、目录目标、junction 逃逸、活动会话中止、旧版工作区与投影缓存服务调用、`apply_patch` 与失败工具结果、多帧 zstd 与截断尾帧、投影缓存失败、工作区 detach 失败、HTTP 防护头、默认跳过外部文件、缺失工作区服务、目录删除失败回滚归档、日志缺失与目录缺失区分，0.4.0 的 12 项：`deleteSession` 清理根会话与子会话、失败回滚且零删文件、释放超时返回 409 并回滚、活动会话不调用 `deleteSession`、未确认删除根会话判失败、子会话投影缓存失败转 `partial`、活动检查通过时不写归档、活动检查拒绝运行中会话、写入句柄占用映射 `session-open` 并给出中文指引、活动检查异常回退归档检查、存储后端不支持返回 501、插件版本号与 `package.json` 一致，以及产物覆盖 4 项：命令产物扫描与新建目录整目录清理、修改已有文件默认不删除、显式勾选后删除已有文件、子代理会话产物合并。
 
 宿主端是否装载：
 

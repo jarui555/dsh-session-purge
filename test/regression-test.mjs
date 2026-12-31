@@ -75,8 +75,19 @@ function callRecords(calls) {
 function writeSession(id, cwd, calls, options = {}) {
   const dir = path.join(BUCKET, id);
   fs.mkdirSync(dir, { recursive: true });
+  const created = options.createdAt || Date.now();
   const records = [
-    { type: "session", seq: 0, time: Date.now(), cwd, title: `title-${id}` },
+    {
+      type: "session",
+      id,
+      seq: 0,
+      time: created,
+      createdAt: created,
+      cwd,
+      title: `title-${id}`,
+      ...(options.parentSession ? { parentSession: options.parentSession } : {}),
+      ...(options.origin ? { origin: options.origin } : {}),
+    },
     ...callRecords(calls),
   ];
   let frames = [];
@@ -963,6 +974,123 @@ await test("plugin version matches package.json", async () => {
   const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   assert.equal(__testing.PLUGIN_VERSION, pkg.version);
   assert.equal(/^\d+\.\d+\.\d+$/.test(pkg.version), true);
+});
+
+/* 32. 命令类调用：扫描 cwd 中会话期间新增的文件与目录，删除文件并收走空目录 */
+await test("shell-created files and new directories are scanned and cleaned", async () => {
+  const id = "session-26262626-2626-4626-8626-262626262626";
+  const cwd = path.join(HOME, "work", "scan-project");
+  fs.mkdirSync(cwd, { recursive: true });
+  const direct = path.join(cwd, "direct.txt");
+  touch(direct, "direct");
+  const dir = writeSession(id, cwd, [
+    { name: "pwsh", args: { command: "adb pull /data/app/base.apk out/base.apk" } },
+    { name: "write", args: { file_path: direct } },
+  ]);
+  const outDir = path.join(cwd, "out");
+  fs.mkdirSync(outDir, { recursive: true });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const pulled = path.join(outDir, "base.apk");
+  touch(pulled, "apk");
+  const preview = mod.buildPreview(id);
+  assert.equal(preview.ok, true, JSON.stringify(preview));
+  const byPath = new Map(preview.artifacts.map((item) => [item.path, item]));
+  assert.equal(byPath.has(outDir), true);
+  assert.equal(byPath.get(outDir).action, "scan-dir");
+  assert.equal(byPath.get(outDir).source, "scan");
+  assert.equal(byPath.get(outDir).created, true);
+  assert.equal(byPath.get(outDir).fileCount, 1);
+  assert.equal(preview.notices.some((item) => item.includes("工作目录扫描补充")), true);
+  const registry = makeRegistry([], { sessionId: id, deleteSession: true });
+  const out = await mod.runPurge(
+    { sessionId: id, deleteFiles: true },
+    { workspaceRegistry: registry, storageDomain: {}, checkActivity: async () => [] },
+  );
+  assert.equal(out.ok, true, JSON.stringify(out.errors));
+  assert.equal(fs.existsSync(direct), false);
+  assert.equal(fs.existsSync(pulled), false);
+  assert.equal(fs.existsSync(outDir), false);
+  assert.equal(out.files.removed.includes(outDir), true);
+  assert.equal(fs.existsSync(dir), false);
+});
+
+/* 33. 修改已有文件：标记 created=false，默认不勾选、不删除 */
+await test("pre-existing edited file is not deleted by default", async () => {
+  const id = "session-27272727-2727-4727-8727-272727272727";
+  const cwd = path.join(HOME, "work", "old-project");
+  fs.mkdirSync(cwd, { recursive: true });
+  const old = path.join(cwd, "old.txt");
+  touch(old, "old");
+  const dir = writeSession(id, cwd, [{ name: "edit", args: { file_path: old } }], {
+    createdAt: Date.now() + 60000,
+  });
+  const preview = mod.buildPreview(id);
+  assert.equal(preview.ok, true, JSON.stringify(preview));
+  const artifact = preview.artifacts.find((item) => item.path === old);
+  assert.equal(artifact.created, false);
+  const registry = makeRegistry([], { sessionId: id, deleteSession: true });
+  const out = await mod.runPurge(
+    { sessionId: id, deleteFiles: true },
+    { workspaceRegistry: registry, storageDomain: {}, checkActivity: async () => [] },
+  );
+  assert.equal(out.ok, true, JSON.stringify(out.errors));
+  assert.equal(out.files.removed.length, 0);
+  assert.equal(fs.existsSync(old), true);
+  assert.equal(fs.existsSync(dir), false);
+});
+
+/* 34. 修改已有文件：用户显式勾选后仍可删除 */
+await test("pre-existing edited file can still be deleted when explicitly selected", async () => {
+  const id = "session-28282828-2828-4828-8828-282828282828";
+  const cwd = path.join(HOME, "work", "old-project");
+  const old = path.join(cwd, "old.txt");
+  assert.equal(fs.existsSync(old), true);
+  writeSession(id, cwd, [{ name: "edit", args: { file_path: old } }], {
+    createdAt: Date.now() + 60000,
+  });
+  const registry = makeRegistry([], { sessionId: id, deleteSession: true });
+  const out = await mod.runPurge(
+    { sessionId: id, deleteFiles: true, paths: [old] },
+    { workspaceRegistry: registry, storageDomain: {}, checkActivity: async () => [] },
+  );
+  assert.equal(out.ok, true, JSON.stringify(out.errors));
+  assert.equal(out.files.removed.length, 1);
+  assert.equal(fs.existsSync(old), false);
+});
+
+/* 35. 子代理独立会话写出的文件合并进根会话清单 */
+await test("subagent session artifacts are merged into root preview and purge", async () => {
+  const rootId = "session-29292929-2929-4929-8929-292929292929";
+  const childId = "session-29292929-2929-4929-8929-292929292930";
+  const cwd = path.join(HOME, "work", "sub-project");
+  fs.mkdirSync(cwd, { recursive: true });
+  const childOut = path.join(cwd, "child-output.txt");
+  touch(childOut, "child");
+  const childDir = writeSession(childId, cwd, [{ name: "write", args: { file_path: childOut } }], {
+    parentSession: rootId,
+    origin: "subagent",
+  });
+  const rootDir = writeSession(rootId, cwd, [
+    { name: "subagent", args: { description: "helper", name: "helper", prompt: "write file" } },
+  ]);
+  const preview = mod.buildPreview(rootId);
+  assert.equal(preview.ok, true, JSON.stringify(preview));
+  const artifact = preview.artifacts.find((item) => item.path === childOut);
+  assert.equal(!!artifact, true);
+  assert.equal(artifact.source, "subagent");
+  assert.equal(artifact.sessionId, childId);
+  assert.equal(artifact.created, true);
+  const registry = makeRegistry([], { sessionId: rootId, deleteSession: true, descendants: [childId] });
+  const out = await mod.runPurge(
+    { sessionId: rootId, deleteFiles: true },
+    { workspaceRegistry: registry, storageDomain: {}, checkActivity: async () => [] },
+  );
+  assert.equal(out.ok, true, JSON.stringify(out.errors));
+  assert.equal(out.workspace.descendants, 1);
+  assert.equal(out.files.removed.includes(childOut), true);
+  assert.equal(fs.existsSync(childOut), false);
+  assert.equal(fs.existsSync(rootDir), false);
+  assert.equal(fs.existsSync(childDir), false);
 });
 
 const failed = results.filter((item) => !item.ok);

@@ -230,7 +230,9 @@ window.__ModuleLoader__.load({
       };
 
       const toggleAll = () => {
-        const existing = artifacts.filter((a) => a.deletable && a.defaultSelected === true && !a.outside).map((a) => a.path);
+        // “全选”是用户的显式操作：选中所有可删除的普通文件，包括扫描候选、
+        // 已有文件与工作目录外文件；默认勾选仍只保留 defaultSelected 项。
+        const existing = artifacts.filter((a) => a.deletable).map((a) => a.path);
         if (picked.size === existing.length) setPicked(new Set());
         else setPicked(new Set(existing));
       };
@@ -678,7 +680,7 @@ window.__ModuleLoader__.load({
         const defaultCandidates = existing.filter((a) => a.defaultSelected === true && !a.outside);
         const createdCount = defaultCandidates.length;
         const preExisting = existing.length - createdCount;
-        const allChecked = defaultCandidates.length > 0 && picked.size === defaultCandidates.length;
+        const allChecked = existing.length > 0 && picked.size === existing.length;
 
         body = h(
           "div",

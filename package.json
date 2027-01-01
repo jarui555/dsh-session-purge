@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-purge",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "private": true,
   "type": "module",
   "description": "归档不是删除：DSH 右键彻底清理会话日志、投影缓存、工作区引用与本次工作产生的文件",

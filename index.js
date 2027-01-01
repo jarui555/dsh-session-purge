@@ -1115,6 +1115,30 @@ async function deleteViaRegistry(registry, sessionId) {
   }
 }
 
+/**
+ * DSH 0.4.0 的 workspaceRegistry.deleteSession 会取消运行中的回合，但不会主动
+ * 释放本进程仍存活的根 Agent；它的写入句柄会让 reserveDeletion 报
+ * SessionAlreadyOwnedError。这里在活动检查通过后显式关闭该 Agent 的 scope。
+ */
+async function releaseLiveAgent(services, sessionId) {
+  const agents = services && services.agents;
+  if (!agents || typeof agents.get !== "function") return { ok: true, released: false };
+  const agent = agents.get(sessionId);
+  if (!agent) return { ok: true, released: false };
+  try {
+    if (agent.scope && typeof agent.scope.dispose === "function") {
+      await agent.scope.dispose();
+    } else if (agent.ctx && agent.ctx.fiber && typeof agent.ctx.fiber.dispose === "function") {
+      await agent.ctx.fiber.dispose();
+    } else {
+      return { ok: false, released: false, error: "live agent has no disposable scope" };
+    }
+    return { ok: true, released: true };
+  } catch (error) {
+    return { ok: false, released: false, error: errText(error) };
+  }
+}
+
 async function removeProjectionCache(sessionId, file, services) {
   let fileExists = false;
   try {
@@ -1431,6 +1455,9 @@ export async function runPurge(body, services = {}) {
 
   if (officialAvailable && !archive.unknown) {
     report.workspace.mode = "deleteSession";
+    const live = await releaseLiveAgent(services, sessionId);
+    report.workspace.liveAgentReleased = live.released === true;
+    if (!live.ok) report.workspace.errors.push(`释放会话写句柄失败：${live.error}`);
     const official = await deleteViaRegistry(registry, sessionId);
     if (!official.ok) {
       report.workspace.status = "failed";
@@ -1516,6 +1543,9 @@ export async function runPurge(body, services = {}) {
   }
 
   report.workspace.mode = "archive-manual";
+  const live = await releaseLiveAgent(services, sessionId);
+  report.workspace.liveAgentReleased = live.released === true;
+  if (!live.ok) report.workspace.errors.push(`释放会话写句柄失败：${live.error}`);
 
   try {
     if (!isDirectSessionDir(located.dir)) throw new Error("会话目录归属校验失败");
@@ -1757,6 +1787,9 @@ export function apply(ctx) {
       },
       get storageDomain() {
         return typeof webCtx.get === "function" ? webCtx.get("storageDomain") : webCtx.storageDomain;
+      },
+      get agents() {
+        return typeof webCtx.get === "function" ? webCtx.get("agents") : webCtx.agents;
       },
       checkActivity:
         typeof webCtx.waterfall === "function"

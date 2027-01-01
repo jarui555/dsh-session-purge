@@ -1230,6 +1230,35 @@ await test("legacy root-only purge preserves descendant session artifacts", asyn
   assert.equal(out.files.skipped.some((item) => item.reason.includes("旧版只删除根会话")), true);
 });
 
+/* 41. Host 侧 live Agent 的写句柄在 deleteSession 前被显式释放 */
+await test("host releases live agent scope before official deleteSession", async () => {
+  const id = "session-35353535-3535-4535-8535-353535353535";
+  const cwd = path.join(HOME, "work", "live-agent");
+  fs.mkdirSync(cwd, { recursive: true });
+  const file = path.join(cwd, "live.txt");
+  const dir = writeSession(id, cwd, [{ name: "write", args: { file_path: file } }]);
+  touch(file, "live");
+  const disposed = [];
+  const liveAgents = new Map([
+    [id, { scope: { async dispose() { disposed.push(id); liveAgents.delete(id); } } }],
+  ]);
+  const registry = makeRegistry([], { sessionId: id, deleteSession: true });
+  const out = await mod.runPurge(
+    { sessionId: id, deleteFiles: true, paths: [file] },
+    {
+      workspaceRegistry: registry,
+      storageDomain: {},
+      checkActivity: async () => [],
+      agents: { get: (sessionId) => liveAgents.get(sessionId) },
+    },
+  );
+  assert.equal(out.ok, true, JSON.stringify(out.errors));
+  assert.deepEqual(disposed, [id]);
+  assert.equal(out.workspace.liveAgentReleased, true);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(fs.existsSync(dir), false);
+});
+
 const failed = results.filter((item) => !item.ok);
 fs.writeFileSync(path.join(HERE, "regression-result.json"), JSON.stringify({ at: new Date().toISOString(), results }, null, 2));
 console.log(`\n${results.length - failed.length}/${results.length} passed`);

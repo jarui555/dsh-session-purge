@@ -73,7 +73,7 @@ function callRecords(calls) {
 }
 
 function writeSession(id, cwd, calls, options = {}) {
-  const dir = path.join(BUCKET, id);
+  const dir = path.join(options.bucket || BUCKET, id);
   fs.mkdirSync(dir, { recursive: true });
   const created = options.createdAt || Date.now();
   const records = [
@@ -87,7 +87,9 @@ function writeSession(id, cwd, calls, options = {}) {
       title: `title-${id}`,
       ...(options.parentSession ? { parentSession: options.parentSession } : {}),
       ...(options.origin ? { origin: options.origin } : {}),
+      ...(options.isSeeded === true ? { isSeeded: true } : {}),
     },
+    ...(options.prefixRecords || []),
     ...callRecords(calls),
   ];
   let frames = [];
@@ -128,7 +130,11 @@ function makeRegistry(activeIds = [], options = {}) {
     },
     async archiveSession(id) {
       state.calls.push(`archive:${id}`);
-      if (options.archiveFail) throw new Error("archive boom");
+      if (options.archiveFail) {
+        const error = new Error(options.archiveFailMessage || "archive boom");
+        if (options.archiveFailName) error.name = options.archiveFailName;
+        throw error;
+      }
       if (activeIds.includes(id)) {
         const error = new Error("session active");
         error.code = "workspace/session-active";
@@ -258,7 +264,7 @@ await test("empty paths deletes zero files", async () => {
 });
 
 /* 4. paths 缂虹渷鎵嶅垹闄ゅ叏閮ㄦ竻鍗曟枃浠?*/
-await test("omitted paths deletes all listed artifacts", async () => {
+await test("omitted paths deletes zero work files and preserves artifacts", async () => {
   const id = "session-33333333-3333-4333-8333-333333333333";
   const a = path.join(CWD, "all-a.txt");
   const b = path.join(CWD, "all-b.txt");
@@ -275,9 +281,9 @@ await test("omitted paths deletes all listed artifacts", async () => {
     { workspaceRegistry: registry, storageDomain: domain.storageDomain },
   );
   assert.equal(out.ok, true, JSON.stringify(out.errors));
-  assert.equal(out.files.removed.length, 2);
-  assert.equal(fs.existsSync(a), false);
-  assert.equal(fs.existsSync(b), false);
+  assert.equal(out.files.removed.length, 0);
+  assert.equal(fs.existsSync(a), true);
+  assert.equal(fs.existsSync(b), true);
   assert.equal(fs.existsSync(dir), false);
 });
 
@@ -451,12 +457,11 @@ await test("apply_patch and failed tool result extraction", async () => {
   assert.equal(byPath.has(add), true);
   assert.equal(byPath.has(update), true);
   assert.equal(byPath.has(move), true);
-  assert.equal(byPath.has(del), true);
+  assert.equal(byPath.has(del), false);
   assert.equal(byPath.has(failed), false);
   assert.equal(byPath.get(add).action, "write");
   assert.equal(byPath.get(update).action, "edit");
-  assert.equal(byPath.get(move).action, "write");
-  assert.equal(byPath.get(del).action, "edit");
+  assert.equal(byPath.get(move).action, "move");
   assert.equal(byPath.get(present).action, "present");
 });
 
@@ -614,15 +619,17 @@ await test("default artifact selection skips outside files", async () => {
     { name: "write", args: { file_path: inside } },
     { name: "write", args: { file_path: outside } },
   ]);
+  const preview = mod.buildPreview(id);
+  assert.equal(preview.ok, true, JSON.stringify(preview));
+  assert.equal(preview.artifacts.find((a) => a.path === outside).defaultSelected, false);
   const registry = makeRegistry([], { sessionId: id });
   const out = await mod.runPurge(
-    { sessionId: id, deleteFiles: true },
+    { sessionId: id, deleteFiles: true, paths: [inside] },
     { workspaceRegistry: registry, storageDomain: {} },
   );
   assert.equal(out.ok, true, JSON.stringify(out.errors));
   assert.equal(fs.existsSync(inside), false);
   assert.equal(fs.existsSync(outside), true);
-  assert.equal(out.files.skipped.some((item) => item.path === outside), true);
 });
 
 /* 17. workspaceRegistry 缂哄け鏃朵腑姝紝闆跺垹鐩?*/
@@ -660,7 +667,7 @@ await test("session directory failure rolls back archive and is not green", asyn
     assert.equal(out.sessionDir.status, "failed");
     assert.equal(out.workspace.status, "rolled-back");
     assert.equal(out.workspace.rollback, "unarchived");
-    assert.equal(fs.existsSync(file), false);
+    assert.equal(fs.existsSync(file), true);
     assert.equal(fs.existsSync(sessionDir), true);
     assert.equal(registry.state.calls.includes(`unarchive:${id}`), true);
   } finally {
@@ -976,8 +983,8 @@ await test("plugin version matches package.json", async () => {
   assert.equal(/^\d+\.\d+\.\d+$/.test(pkg.version), true);
 });
 
-/* 32. 命令类调用：扫描 cwd 中会话期间新增的文件与目录，删除文件并收走空目录 */
-await test("shell-created files and new directories are scanned and cleaned", async () => {
+/* 32. 命令类调用：扫描只提供普通文件候选，默认不勾选；取消或未选的目录内容必须保留 */
+await test("shell scan lists manual file candidates without recursive directory deletion", async () => {
   const id = "session-26262626-2626-4626-8626-262626262626";
   const cwd = path.join(HOME, "work", "scan-project");
   fs.mkdirSync(cwd, { recursive: true });
@@ -992,25 +999,30 @@ await test("shell-created files and new directories are scanned and cleaned", as
   await new Promise((resolve) => setTimeout(resolve, 50));
   const pulled = path.join(outDir, "base.apk");
   touch(pulled, "apk");
+  const keep = path.join(outDir, "keep.txt");
+  touch(keep, "keep");
   const preview = mod.buildPreview(id);
   assert.equal(preview.ok, true, JSON.stringify(preview));
   const byPath = new Map(preview.artifacts.map((item) => [item.path, item]));
-  assert.equal(byPath.has(outDir), true);
-  assert.equal(byPath.get(outDir).action, "scan-dir");
-  assert.equal(byPath.get(outDir).source, "scan");
-  assert.equal(byPath.get(outDir).created, true);
-  assert.equal(byPath.get(outDir).fileCount, 1);
+  assert.equal(byPath.has(outDir), false);
+  assert.equal(byPath.has(pulled), true);
+  assert.equal(byPath.get(pulled).action, "scan");
+  assert.equal(byPath.get(pulled).source, "scan");
+  assert.equal(byPath.get(pulled).created, "unknown");
+  assert.equal(byPath.get(pulled).defaultSelected, false);
+  assert.equal(byPath.get(pulled).deletable, true);
   assert.equal(preview.notices.some((item) => item.includes("工作目录扫描补充")), true);
   const registry = makeRegistry([], { sessionId: id, deleteSession: true });
   const out = await mod.runPurge(
-    { sessionId: id, deleteFiles: true },
+    { sessionId: id, deleteFiles: true, paths: [direct, pulled] },
     { workspaceRegistry: registry, storageDomain: {}, checkActivity: async () => [] },
   );
   assert.equal(out.ok, true, JSON.stringify(out.errors));
   assert.equal(fs.existsSync(direct), false);
   assert.equal(fs.existsSync(pulled), false);
-  assert.equal(fs.existsSync(outDir), false);
-  assert.equal(out.files.removed.includes(outDir), true);
+  assert.equal(fs.existsSync(keep), true);
+  assert.equal(fs.existsSync(outDir), true);
+  assert.equal(out.files.removed.includes(outDir), false);
   assert.equal(fs.existsSync(dir), false);
 });
 
@@ -1065,11 +1077,11 @@ await test("subagent session artifacts are merged into root preview and purge", 
   const cwd = path.join(HOME, "work", "sub-project");
   fs.mkdirSync(cwd, { recursive: true });
   const childOut = path.join(cwd, "child-output.txt");
-  touch(childOut, "child");
   const childDir = writeSession(childId, cwd, [{ name: "write", args: { file_path: childOut } }], {
     parentSession: rootId,
     origin: "subagent",
   });
+  touch(childOut, "child");
   const rootDir = writeSession(rootId, cwd, [
     { name: "subagent", args: { description: "helper", name: "helper", prompt: "write file" } },
   ]);
@@ -1080,9 +1092,10 @@ await test("subagent session artifacts are merged into root preview and purge", 
   assert.equal(artifact.source, "subagent");
   assert.equal(artifact.sessionId, childId);
   assert.equal(artifact.created, true);
+  assert.equal(artifact.defaultSelected, false);
   const registry = makeRegistry([], { sessionId: rootId, deleteSession: true, descendants: [childId] });
   const out = await mod.runPurge(
-    { sessionId: rootId, deleteFiles: true },
+    { sessionId: rootId, deleteFiles: true, paths: [childOut] },
     { workspaceRegistry: registry, storageDomain: {}, checkActivity: async () => [] },
   );
   assert.equal(out.ok, true, JSON.stringify(out.errors));
@@ -1091,6 +1104,130 @@ await test("subagent session artifacts are merged into root preview and purge", 
   assert.equal(fs.existsSync(childOut), false);
   assert.equal(fs.existsSync(rootDir), false);
   assert.equal(fs.existsSync(childDir), false);
+});
+
+/* 36. 预览后文件身份变化：确认请求被拒，文件与会话都保留 */
+await test("preview identity mismatch rejects purge and preserves file", async () => {
+  const id = "session-30303030-3030-4030-8030-303030303030";
+  const cwd = path.join(HOME, "work", "identity-project");
+  fs.mkdirSync(cwd, { recursive: true });
+  const file = path.join(cwd, "changing.txt");
+  const dir = writeSession(id, cwd, [{ name: "write", args: { file_path: file } }]);
+  touch(file, "v1");
+  const preview = mod.buildPreview(id);
+  const artifact = preview.artifacts.find((item) => item.path === file);
+  assert.equal(!!artifact, true);
+  fs.writeFileSync(file, "version-two", "utf8");
+  const registry = makeRegistry([], { sessionId: id, deleteSession: true });
+  const out = await mod.runPurge(
+    { sessionId: id, deleteFiles: true, paths: [file], expected: [{ path: file, identity: artifact.identity }] },
+    { workspaceRegistry: registry, storageDomain: {}, checkActivity: async () => [] },
+  );
+  assert.equal(out.ok, false);
+  assert.equal(out.code, "file-changed");
+  assert.equal(out.httpStatus, 409);
+  assert.equal(fs.existsSync(file), true);
+  assert.equal(fs.existsSync(dir), true);
+  assert.deepEqual(registry.state.calls, []);
+});
+
+/* 37. 归档抛 unknown/not-found 也必须中止，禁止降级手动删盘 */
+await test("archive unknown error aborts and never falls back to manual delete", async () => {
+  const id = "session-31313131-3131-4131-8131-313131313131";
+  const file = path.join(CWD, "archive-unknown.txt");
+  const dir = writeSession(id, CWD, [{ name: "write", args: { file_path: file } }]);
+  touch(file, "x");
+  const registry = makeRegistry([], {
+    sessionId: id,
+    deleteSession: true,
+    archiveFail: true,
+    archiveFailName: "WorkspaceUnknownSessionError",
+    archiveFailMessage: "unknown session",
+  });
+  const out = await mod.runPurge(
+    { sessionId: id, deleteFiles: true, paths: [file] },
+    { workspaceRegistry: registry, storageDomain: {} },
+  );
+  assert.equal(out.ok, false);
+  assert.equal(out.code, "archive-failed");
+  assert.deepEqual(registry.state.calls, [`archive:${id}`]);
+  assert.equal(fs.existsSync(file), true);
+  assert.equal(fs.existsSync(dir), true);
+});
+
+/* 38. fork/seed 继承前缀里的 tool/call 不能算成本会话产物 */
+await test("seeded inherited tool calls are excluded from artifacts", async () => {
+  const id = "session-32323232-3232-4232-8232-323232323232";
+  const cwd = path.join(HOME, "work", "seed-project");
+  fs.mkdirSync(cwd, { recursive: true });
+  const inherited = path.join(cwd, "inherited.txt");
+  const own = path.join(cwd, "own.txt");
+  const callId = "call_inherited_1";
+  writeSession(id, cwd, [{ name: "write", args: { file_path: own } }], {
+    isSeeded: true,
+    prefixRecords: [
+      { type: "tool/call", seq: 1, time: Date.now(), data: { callId, name: "write", arguments: JSON.stringify({ file_path: inherited }) } },
+      { type: "tool/result", seq: 2, time: Date.now(), data: { message: { role: "tool", toolCallId: callId, content: [{ type: "text", text: "ok" }] } } },
+      { type: "session/end-seed", seq: 3, time: Date.now(), data: { inherited: true } },
+    ],
+  });
+  touch(inherited, "old");
+  touch(own, "new");
+  const preview = mod.buildPreview(id);
+  assert.equal(preview.ok, true, JSON.stringify(preview));
+  assert.equal(preview.artifacts.some((item) => item.path === inherited), false);
+  assert.equal(preview.artifacts.some((item) => item.path === own), true);
+});
+
+/* 39. 子会话位于不同 bucket 也能通过 parentSession 找到 */
+await test("subagent session in another bucket is discovered", async () => {
+  const otherBucket = path.join(SESSIONS, "--other-bucket--");
+  fs.mkdirSync(otherBucket, { recursive: true });
+  const rootId = "session-33333333-3333-4333-8333-333333333333";
+  const childId = "session-33333333-3333-4333-8333-333333333334";
+  const cwd = path.join(HOME, "work", "cross-bucket");
+  fs.mkdirSync(cwd, { recursive: true });
+  const outFile = path.join(cwd, "cross.txt");
+  writeSession(childId, cwd, [{ name: "write", args: { file_path: outFile } }], {
+    bucket: otherBucket,
+    parentSession: rootId,
+    origin: "subagent",
+  });
+  touch(outFile, "cross");
+  writeSession(rootId, cwd, [{ name: "subagent", args: { description: "x", name: "x", prompt: "x" } }]);
+  const preview = mod.buildPreview(rootId);
+  assert.equal(preview.ok, true, JSON.stringify(preview));
+  const artifact = preview.artifacts.find((item) => item.path === outFile);
+  assert.equal(!!artifact, true);
+  assert.equal(artifact.source, "subagent");
+});
+
+/* 40. 旧版只删根会话：子会话产物即使被请求也必须保留 */
+await test("legacy root-only purge preserves descendant session artifacts", async () => {
+  const otherBucket = path.join(SESSIONS, "--other-legacy--");
+  fs.mkdirSync(otherBucket, { recursive: true });
+  const rootId = "session-34343434-3434-4434-8434-343434343434";
+  const childId = "session-34343434-3434-4434-8434-343434343435";
+  const cwd = path.join(HOME, "work", "legacy-child");
+  fs.mkdirSync(cwd, { recursive: true });
+  const outFile = path.join(cwd, "legacy-child.txt");
+  writeSession(childId, cwd, [{ name: "write", args: { file_path: outFile } }], {
+    bucket: otherBucket,
+    parentSession: rootId,
+    origin: "subagent",
+  });
+  touch(outFile, "legacy");
+  const rootDir = writeSession(rootId, cwd, [{ name: "subagent", args: { description: "x", name: "x", prompt: "x" } }]);
+  const registry = makeRegistry([], { sessionId: rootId });
+  const out = await mod.runPurge(
+    { sessionId: rootId, deleteFiles: true, paths: [outFile] },
+    { workspaceRegistry: registry, storageDomain: {} },
+  );
+  assert.equal(out.ok, true, JSON.stringify(out.errors));
+  assert.equal(out.files.removed.length, 0);
+  assert.equal(fs.existsSync(outFile), true);
+  assert.equal(fs.existsSync(rootDir), false);
+  assert.equal(out.files.skipped.some((item) => item.reason.includes("旧版只删除根会话")), true);
 });
 
 const failed = results.filter((item) => !item.ok);

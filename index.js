@@ -89,6 +89,7 @@ const SCAN_SKIP_DIRS = new Set([
 ]);
 const SCAN_MAX_ENTRIES = 20000;
 const SCAN_MAX_FILES = 5000;
+const SCAN_MAX_CANDIDATES = 5000;
 
 /* ── 基础工具 ──────────────────────────────────────────── */
 
@@ -105,12 +106,32 @@ function pathKey(value) {
 
 function isWithin(parent, child) {
   const rel = path.relative(parent, child);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 function isStrictlyInside(parent, child) {
   const rel = path.relative(parent, child);
-  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function canonicalSessionId(raw) {
+  const id = normalizeSessionId(raw);
+  const uuid = id.replace(/^session-/i, "").toLowerCase();
+  return `session-${uuid}`;
+}
+
+function fileIdentity(stat) {
+  return JSON.stringify({
+    dev: String(stat.dev),
+    ino: String(stat.ino),
+    size: Number(stat.size),
+    mtimeMs: Number(stat.mtimeMs),
+    birthtimeMs: Number(stat.birthtimeMs),
+    mode: Number(stat.mode),
+    file: stat.isFile(),
+    directory: stat.isDirectory(),
+    symlink: stat.isSymbolicLink(),
+  });
 }
 
 /* ── zstd 多帧读取 ─────────────────────────────────────── */
@@ -265,15 +286,43 @@ export function locateSession(sessionId) {
     dirs = [];
   }
 
-  for (const d of dirs) {
-    if (!d.isDirectory() || d.isSymbolicLink()) continue;
-    const root = path.join(SESSIONS_DIR, d.name);
-    for (const cand of candidates) {
-      if (!SESSION_ID_RE.test(cand)) continue;
+  for (const cand of candidates) {
+    if (!SESSION_ID_RE.test(cand)) continue;
+    const matches = [];
+    for (const d of dirs) {
+      if (!d.isDirectory() || d.isSymbolicLink() || d.name.includes("~deleting-")) continue;
+      const root = path.join(SESSIONS_DIR, d.name);
       const dir = path.join(root, cand);
       if (path.dirname(dir) !== root || path.basename(dir) !== cand) continue;
       if (!isDirectSessionDir(dir)) continue;
-      return { sessionId: cand, dir, root };
+      matches.push({ sessionId: cand, dir, root });
+    }
+    if (matches.length > 1) {
+      const error = new Error(`会话 id 在多个存储目录中重复，拒绝猜测目标：${cand}`);
+      error.code = "SESSION_ID_AMBIGUOUS";
+      throw error;
+    }
+    if (matches.length === 1) {
+      const match = matches[0];
+      const log = path.join(match.dir, "session.v4.jsonl.zstd");
+      if (!fs.existsSync(log)) {
+        // The caller decides whether a missing log is fatal (file deletion
+        // needs the manifest) or acceptable (session-only cleanup).
+        return match;
+      }
+      const header = readSessionHeader(log);
+      if (!header || typeof header.id !== "string") {
+        const error = new Error(`会话日志头无法验证 id：${match.dir}`);
+        error.code = "SESSION_HEADER_UNVERIFIED";
+        throw error;
+      }
+      if (canonicalSessionId(header.id) !== canonicalSessionId(cand)) {
+        const error = new Error(`会话目录与日志 header id 不一致：${match.dir}`);
+        error.code = "SESSION_ID_MISMATCH";
+        throw error;
+      }
+      match.sessionId = normalizeSessionId(header.id);
+      return match;
     }
   }
   return null;
@@ -347,7 +396,7 @@ export function parsePatchPaths(text) {
       rawPath = rawPath.slice(1, -1);
     }
     if (!rawPath) continue;
-    const action = match[1] === "Add File" || match[1] === "Move to" ? "write" : "edit";
+    const action = match[1] === "Add File" ? "write" : match[1] === "Move to" ? "move" : match[1] === "Delete File" ? "delete" : "edit";
     out.push({ path: rawPath, action });
   }
   return out;
@@ -363,6 +412,43 @@ function parseArgs(raw) {
   }
 }
 
+function toolResultState(records) {
+  const calls = new Map();
+  const results = new Map();
+  for (const record of records) {
+    if (!record || !record.data) continue;
+    const data = record.data;
+    if (record.type === "tool/call" && data.callId) calls.set(data.callId, data);
+    if (record.type === "tool/result") {
+      const message = data.message || {};
+      const callId = message.toolCallId || data.callId || message.source?.callId;
+      if (callId) results.set(callId, { data, message });
+    }
+  }
+  const succeeded = new Set();
+  const failed = new Set();
+  for (const [callId, result] of results) {
+    const { data, message } = result;
+    const isError = message.isError === true || data.isError === true;
+    if (isError) failed.add(callId);
+    else succeeded.add(callId);
+  }
+  return { calls, results, succeeded, failed };
+}
+
+function ownEventRecords(records, header) {
+  if (!Array.isArray(records)) return [];
+  if (!header || header.isSeeded !== true) return records;
+  const markerIndex = records.findIndex((record) =>
+    record && record.type === "session/end-seed" && record.data && record.data.inherited === true,
+  );
+  if (markerIndex >= 0) return records.slice(markerIndex + 1);
+  // A seeded log without its inherited boundary is not safe for automatic
+  // artifact attribution. Return no inherited tool calls; other own history
+  // can still be previewed by the UI as an incomplete manifest.
+  return [];
+}
+
 /**
  * 汇总会话里被写过的文件。
  * - write / apply_patch 新增 → 记为「新建/覆盖」
@@ -374,23 +460,11 @@ export function collectArtifacts(records, cwd, options = {}) {
   const createdAt = options.createdAt ? Number(options.createdAt) : null;
   const source = options.source || "tool";
   const sessionId = options.sessionId || null;
-  const failedCalls = new Set();
-  for (const record of records) {
-    if (!record || record.type !== "tool/result") continue;
-    const data = record.data || {};
-    const message = data.message || {};
-    const callId = message.toolCallId || data.callId || (message.source && message.source.callId);
-    if (!callId) continue;
-    const isError =
-      message.isError === true ||
-      data.isError === true ||
-      message.error !== undefined ||
-      data.error !== undefined;
-    if (isError) failedCalls.add(callId);
-  }
+  const ownRecords = ownEventRecords(records, options.header);
+  const state = toolResultState(ownRecords);
 
   const seen = new Map();
-  const note = (rawPath, action) => {
+  const note = (rawPath, action, callId) => {
     if (typeof rawPath !== "string" || !rawPath.trim()) return;
     let abs = rawPath.trim();
     if (!path.isAbsolute(abs)) {
@@ -400,13 +474,13 @@ export function collectArtifacts(records, cwd, options = {}) {
     abs = path.normalize(abs);
     const key = pathKey(abs);
     if (seen.has(key)) return;
-    seen.set(key, { path: abs, action, source, sessionId });
+    seen.set(key, { path: abs, action, source, sessionId, callId: callId || null });
   };
 
-  for (const record of records) {
+  for (const record of ownRecords) {
     if (!record || record.type !== "tool/call") continue;
     const data = record.data || {};
-    if (data.callId && failedCalls.has(data.callId)) continue;
+    if (!data.callId || !state.succeeded.has(data.callId) || state.failed.has(data.callId)) continue;
     const tool = String(data.name || "").toLowerCase();
     const args = parseArgs(data.arguments);
 
@@ -414,18 +488,21 @@ export function collectArtifacts(records, cwd, options = {}) {
       const patchText = pickPatchText(args);
       const patchPaths = parsePatchPaths(patchText);
       if (patchPaths.length) {
-        for (const item of patchPaths) note(item.path, item.action);
+        for (const item of patchPaths) {
+          if (item.action === "delete") continue;
+          note(item.path, item.action, data.callId);
+        }
       } else {
-        note(pickPath(args), "edit");
+        note(pickPath(args), "edit", data.callId);
       }
     } else if (WRITE_TOOLS.has(tool)) {
-      note(pickPath(args), "write");
+      note(pickPath(args), "write", data.callId);
     } else if (EDIT_TOOLS.has(tool)) {
-      note(pickPath(args), "edit");
+      note(pickPath(args), "edit", data.callId);
     } else if (PRESENT_TOOLS.has(tool)) {
       const files = args && Array.isArray(args.files) ? args.files : [];
       for (const file of files) {
-        note(file && (file.path || file.file_path || file.filePath), "present");
+        note(file && (file.path || file.file_path || file.filePath), "present", data.callId);
       }
     }
   }
@@ -441,13 +518,10 @@ export function collectArtifacts(records, cwd, options = {}) {
     const exists = !!stat;
     const isDir = !!stat && stat.isDirectory();
     const inside = cwd ? isStrictlyInside(cwd, item.path) : false;
-    let created = true;
+    let created = false;
     if (createdAt && stat) {
       const born = stat.birthtimeMs || 0;
-      if (born > 0) created = born >= createdAt - CREATED_TOLERANCE_MS;
-      else if (item.action === "edit") created = false;
-    } else if (item.action === "edit") {
-      created = false;
+      if (born > 0) created = born >= createdAt && born <= Date.now() + 1000;
     }
     rows.push({
       ...item,
@@ -455,16 +529,22 @@ export function collectArtifacts(records, cwd, options = {}) {
       size: stat && stat.isFile() ? stat.size : 0,
       isDir,
       isSymlink: !!stat && stat.isSymbolicLink(),
-      deletable: exists && !isDir,
+      deletable: exists && !isDir && !item.isSymlink,
       outside: !inside,
       created,
+      defaultSelected: source === "tool" && created && inside && ["write", "edit"].includes(item.action),
+      identity: stat ? fileIdentity(stat) : null,
     });
   }
   return rows;
 }
 
 function idKey(value) {
-  return String(value || "").replace(/^session-/i, "").toLowerCase();
+  try {
+    return canonicalSessionId(value).toLowerCase();
+  } catch {
+    return null;
+  }
 }
 
 /** 只解压日志第一帧读取会话 header，用于快速建立父子会话索引。 */
@@ -483,7 +563,13 @@ function readSessionHeader(file) {
       const { frames } = splitZstdFrames(view);
       if (!frames.length) continue;
       try {
-        const text = zlib.zstdDecompressSync(view.subarray(frames[0].start, frames[0].end)).toString("utf8");
+        const text = Buffer.concat(frames.map((frame) => {
+          try {
+            return zlib.zstdDecompressSync(view.subarray(frame.start, frame.end));
+          } catch {
+            return Buffer.alloc(0);
+          }
+        })).toString("utf8");
         for (const line of text.split("\n")) {
           if (!line.trim()) continue;
           let record;
@@ -513,39 +599,59 @@ function readSessionHeader(file) {
 }
 
 /** 找出 parentSession 指向当前会话、origin 为 subagent 或 side 的全部后代会话。 */
-function collectDescendantSessions(rootId, rootDir) {
-  const bucket = path.dirname(rootDir);
+function collectDescendantSessions(rootId) {
   let entries = [];
   try {
-    entries = fs.readdirSync(bucket, { withFileTypes: true });
+    entries = fs.readdirSync(SESSIONS_DIR, { withFileTypes: true });
   } catch {
     return [];
   }
   const records = [];
+  const rootKey = idKey(rootId);
+  if (!rootKey) return [];
   for (const entry of entries) {
-    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-    const dir = path.join(bucket, entry.name);
-    const log = path.join(dir, "session.v4.jsonl.zstd");
-    if (!fs.existsSync(log)) continue;
-    const header = readSessionHeader(log);
-    if (!header) continue;
-    records.push({ id: header.id || entry.name, dir, log, header });
+    if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.includes("~deleting-")) continue;
+    const bucket = path.join(SESSIONS_DIR, entry.name);
+    let sessionEntries = [];
+    try {
+      sessionEntries = fs.readdirSync(bucket, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const child of sessionEntries) {
+      if (!child.isDirectory() || child.isSymbolicLink() || !SESSION_ID_RE.test(child.name)) continue;
+      const dir = path.join(bucket, child.name);
+      const log = path.join(dir, "session.v4.jsonl.zstd");
+      if (!fs.existsSync(log)) continue;
+      const header = readSessionHeader(log);
+      if (!header || typeof header.id !== "string") continue;
+      let headerKey;
+      try {
+        headerKey = idKey(header.id);
+      } catch {
+        continue;
+      }
+      if (!headerKey || headerKey !== idKey(child.name)) continue;
+      records.push({ id: normalizeSessionId(header.id), dir, log, header });
+    }
   }
   const children = new Map();
   for (const record of records) {
     if (record.header.origin !== "subagent" && record.header.origin !== "side") continue;
     if (!record.header.parentSession) continue;
     const parent = idKey(record.header.parentSession);
+    if (!parent) continue;
     if (!children.has(parent)) children.set(parent, []);
     children.get(parent).push(record);
   }
   const out = [];
-  const seen = new Set([idKey(rootId)]);
-  const queue = [idKey(rootId)];
+  const seen = new Set([rootKey]);
+  const queue = [rootKey];
   while (queue.length) {
     const current = queue.shift();
     for (const child of children.get(current) || []) {
       const key = idKey(child.id);
+      if (!key) continue;
       if (seen.has(key)) continue;
       seen.add(key);
       out.push(child);
@@ -555,68 +661,27 @@ function collectDescendantSessions(rootId, rootDir) {
   return out;
 }
 
-function measureDir(root) {
-  let files = 0;
-  let bytes = 0;
-  let entries = 0;
-  let truncated = false;
-  const stack = [root];
-  while (stack.length && !truncated) {
-    const dir = stack.pop();
-    let list;
-    try {
-      list = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of list) {
-      entries += 1;
-      if (entries > 10000) {
-        truncated = true;
-        break;
-      }
-      const abs = path.join(dir, entry.name);
-      if (entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) {
-        if (!SCAN_SKIP_DIRS.has(entry.name)) stack.push(abs);
-        continue;
-      }
-      if (!entry.isFile()) continue;
-      try {
-        const stat = fs.lstatSync(abs);
-        if (stat.isFile()) {
-          files += 1;
-          bytes += stat.size;
-        }
-      } catch {
-        /* 文件在统计期间消失 */
-      }
-    }
-  }
-  return { files, bytes, truncated };
-}
-
-/** 会话期间在 cwd 内新建的文件与目录，用于补齐命令、MCP、子代理写出的产物。 */
+/** 工作目录扫描只提供待确认的普通文件候选，不提供目录删除权限。 */
 function scanRecentFiles(cwd, createdAt, seenKeys) {
   const artifacts = [];
-  const dirs = [];
   const notices = [];
-  if (!cwd || !createdAt) return { artifacts, dirs, notices };
+  if (!cwd || !createdAt) return { artifacts, notices };
   let rootStat;
   try {
     rootStat = fs.statSync(cwd);
   } catch {
-    return { artifacts, dirs, notices };
+    return { artifacts, notices };
   }
-  if (!rootStat.isDirectory()) return { artifacts, dirs, notices };
+  if (!rootStat.isDirectory()) return { artifacts, notices };
   const cutoff = createdAt - CREATED_TOLERANCE_MS;
   const root = path.resolve(cwd);
-  const stack = [root];
+  const queue = [root];
+  let queueIndex = 0;
   let entries = 0;
   let files = 0;
   let truncated = false;
-  while (stack.length && !truncated) {
-    const dir = stack.pop();
+  while (queueIndex < queue.length && !truncated) {
+    const dir = queue[queueIndex++];
     let list;
     try {
       list = fs.readdirSync(dir, { withFileTypes: true });
@@ -633,40 +698,11 @@ function scanRecentFiles(cwd, createdAt, seenKeys) {
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
         if (SCAN_SKIP_DIRS.has(entry.name)) continue;
-        let stat;
-        try {
-          stat = fs.lstatSync(abs);
-        } catch {
-          continue;
-        }
-        if (stat.isDirectory() && !stat.isSymbolicLink() && stat.birthtimeMs && stat.birthtimeMs >= cutoff) {
-          const dirKey = pathKey(abs);
-          if (!seenKeys.has(dirKey)) {
-            seenKeys.add(dirKey);
-            const stats = measureDir(abs);
-            artifacts.push({
-              path: abs,
-              action: "scan-dir",
-              source: "scan",
-              sessionId: null,
-              exists: true,
-              size: stats.bytes,
-              fileCount: stats.files,
-              isDir: true,
-              isSymlink: false,
-              deletable: true,
-              outside: false,
-              created: true,
-            });
-            if (stats.truncated) notices.push(`目录内文件统计达到上限（10000 项），删除时仍按整目录处理：${abs}`);
-          }
-          continue;
-        }
-        stack.push(abs);
+        queue.push(abs);
         continue;
       }
       if (!entry.isFile()) continue;
-      if (files >= SCAN_MAX_FILES) {
+      if (files >= SCAN_MAX_FILES || artifacts.length >= SCAN_MAX_CANDIDATES) {
         truncated = true;
         break;
       }
@@ -694,15 +730,18 @@ function scanRecentFiles(cwd, createdAt, seenKeys) {
         isSymlink: false,
         deletable: true,
         outside: false,
-        created: true,
+        // A timestamp window cannot prove which process/session created this
+        // path. These rows are candidates only and are never default-selected.
+        created: "unknown",
+        defaultSelected: false,
+        identity: fileIdentity(stat),
       });
     }
   }
   if (truncated) {
     notices.push(`工作目录扫描达到上限（${SCAN_MAX_ENTRIES} 项 / ${SCAN_MAX_FILES} 个文件），其余新增文件未列出`);
   }
-  dirs.sort((a, b) => b.length - a.length);
-  return { artifacts, dirs, notices };
+  return { artifacts, notices };
 }
 
 /**
@@ -716,7 +755,7 @@ function collectSessionArtifacts(sessionId, located, rootRecords, rootHeader, op
   const createdAt = rootHeader && rootHeader.createdAt ? Number(rootHeader.createdAt) : null;
   const warnings = [];
   const notices = [];
-  const artifacts = collectArtifacts(rootRecords, cwd, { createdAt, source: "tool", sessionId });
+  const artifacts = collectArtifacts(rootRecords, cwd, { createdAt, source: "tool", sessionId, header: rootHeader });
   const seen = new Set(artifacts.map((item) => pathKey(item.path)));
 
   const counts = { shell: 0, subagent: 0, mcp: 0 };
@@ -736,10 +775,11 @@ function collectSessionArtifacts(sessionId, located, rootRecords, rootHeader, op
       const parsed = readSessionRecords(child.log);
       const childCwd = (child.header && child.header.cwd) || cwd;
       const childCreatedAt = child.header && child.header.createdAt ? Number(child.header.createdAt) : createdAt;
-      const rows = collectArtifacts(parsed.records, childCwd, {
+      const rows = collectArtifacts(parsed.records, cwd, {
         createdAt: childCreatedAt,
         source: "subagent",
         sessionId: child.id,
+        header: child.header,
       });
       for (const row of rows) {
         const key = pathKey(row.path);
@@ -753,11 +793,9 @@ function collectSessionArtifacts(sessionId, located, rootRecords, rootHeader, op
     }
   }
 
-  let dirs = [];
   if (counts.shell > 0 || counts.subagent > 0 || counts.mcp > 0) {
     const scan = scanRecentFiles(cwd, createdAt, seen);
     for (const row of scan.artifacts) artifacts.push(row);
-    dirs = scan.dirs;
     notices.push(...scan.notices);
     if (scan.artifacts.length > 0) {
       notices.push(`工作目录扫描补充了 ${scan.artifacts.length} 个会话期间新增的文件`);
@@ -768,21 +806,26 @@ function collectSessionArtifacts(sessionId, located, rootRecords, rootHeader, op
     );
   }
 
-  return { artifacts, warnings, notices, dirs, descendants: descendants.map((child) => child.id), counts };
+  return { artifacts, warnings, notices, descendants: descendants.map((child) => child.id), counts };
 }
 
 /* ── 删除校验 ──────────────────────────────────────────── */
 
-function validateDeletionPlan({ wanted, artifacts, cwd, allowOutside }) {
+function validateDeletionPlan({ wanted, artifacts, cwd, allowOutside, expected = [] }) {
   const byKey = new Map();
   for (const artifact of artifacts) byKey.set(pathKey(artifact.path), artifact);
+  const expectedById = new Map();
+  if (Array.isArray(expected)) {
+    for (const item of expected) {
+      if (item && typeof item.path === "string" && typeof item.identity === "string") {
+        expectedById.set(pathKey(item.path), item.identity);
+      }
+    }
+  }
 
-  const requested =
-    wanted === null
-      ? artifacts
-          .filter((artifact) => artifact.created !== false && (artifact.deletable || !artifact.exists))
-          .map((artifact) => artifact.path)
-      : wanted;
+  // Omitting paths is an explicit request to delete no work files. Every
+  // artifact deletion must come from the exact list the user checked.
+  const requested = wanted === null ? [] : wanted;
   const seen = new Set();
   const plan = [];
   const skipped = [];
@@ -797,56 +840,29 @@ function validateDeletionPlan({ wanted, artifacts, cwd, allowOutside }) {
     if (!artifact) return { ok: false, error: `路径不在本次会话的文件清单内：${rawPath}` };
     if (seen.has(key)) continue;
     seen.add(key);
+    if (expectedById.has(key) && expectedById.get(key) !== artifact.identity) {
+      return { ok: false, code: "file-changed", error: `文件在预览后已变化，请关闭弹窗重新预览：${artifact.path}` };
+    }
 
-    if (artifact.isDir && artifact.deletable !== true) {
-      if (wanted === null) {
-        skipped.push({ path: artifact.path, reason: "目录不删除" });
-        continue;
-      }
+    if (artifact.isDir) {
       return { ok: false, error: `目标是目录，拒绝删除：${artifact.path}` };
     }
     if (!artifact.exists) {
       skipped.push({ path: artifact.path, reason: "文件已不存在" });
       continue;
     }
+    if (artifact.deletable !== true) {
+      return { ok: false, error: `目标不是可删除的普通文件：${artifact.path}` };
+    }
 
     const abs = path.resolve(artifact.path);
     const inside = base ? isStrictlyInside(base, abs) : false;
     if (!inside && !allowOutside) {
-      if (wanted === null) {
-        skipped.push({ path: artifact.path, reason: "工作目录外，未允许删除" });
-        continue;
-      }
       return { ok: false, error: `文件在工作目录之外，需显式允许：${artifact.path}` };
     }
     plan.push({ ...artifact, abs, inside });
   }
   return { ok: true, plan, skipped };
-}
-
-function pruneEmptyParents(filePath, cwd, createdAt) {
-  const removed = [];
-  if (!cwd || !createdAt) return removed;
-  const base = path.resolve(cwd);
-  let dir = path.dirname(filePath);
-  while (isStrictlyInside(base, dir)) {
-    let stat;
-    try {
-      stat = fs.lstatSync(dir);
-    } catch {
-      break;
-    }
-    if (!stat.isDirectory() || stat.isSymbolicLink()) break;
-    if (!stat.birthtimeMs || stat.birthtimeMs < createdAt - CREATED_TOLERANCE_MS) break;
-    try {
-      fs.rmdirSync(dir);
-      removed.push(dir);
-    } catch {
-      break;
-    }
-    dir = path.dirname(dir);
-  }
-  return removed;
 }
 
 async function removeFiles(plan, cwd, allowOutside, createdAt = null) {
@@ -867,13 +883,10 @@ async function removeFiles(plan, cwd, allowOutside, createdAt = null) {
     const abs = item.abs;
     try {
       const stat = await fsp.lstat(abs);
-      const isDir = stat.isDirectory();
-      if (isDir) {
-        if (!(item.source === "scan" && item.created === true && item.deletable === true && !stat.isSymbolicLink())) {
-          throw new Error("目标是目录，拒绝删除");
-        }
-      } else if (!stat.isFile() && !stat.isSymbolicLink()) {
-        throw new Error("目标不是普通文件");
+      if (stat.isDirectory()) throw new Error("目标是目录，拒绝删除");
+      if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("目标不是普通文件");
+      if (!item.identity || fileIdentity(stat) !== item.identity) {
+        throw new Error("文件在预览后已变化，请关闭弹窗重新预览后再确认");
       }
       if (item.inside) {
         if (!realCwd) throw new Error("会话工作目录不存在，拒绝删除");
@@ -882,17 +895,8 @@ async function removeFiles(plan, cwd, allowOutside, createdAt = null) {
       } else if (!allowOutside) {
         throw new Error("文件在工作目录之外，需显式允许");
       }
-      if (isDir) {
-        await fsp.rm(abs, { recursive: true, force: true });
-      } else {
-        await fsp.unlink(abs);
-      }
+      await fsp.unlink(abs);
       removed.push(abs);
-      if (item.inside) {
-        for (const dir of pruneEmptyParents(abs, cwd, createdAt)) {
-          if (!dirsRemoved.includes(dir)) dirsRemoved.push(dir);
-        }
-      }
     } catch (error) {
       if (error && error.code === "ENOENT") {
         skipped.push({ path: abs, reason: "文件已不存在" });
@@ -909,11 +913,6 @@ async function removeFiles(plan, cwd, allowOutside, createdAt = null) {
 function isActiveError(error) {
   const text = `${error && error.name} ${error && error.code} ${errText(error)}`.toLowerCase();
   return text.includes("active") || text.includes("activity");
-}
-
-function isUnknownSessionError(error) {
-  const text = `${error && error.name} ${error && error.code} ${errText(error)}`.toLowerCase();
-  return text.includes("unknown") || text.includes("not found") || text.includes("不存在");
 }
 
 async function archiveForPurge(registry, sessionId) {
@@ -934,9 +933,6 @@ async function archiveForPurge(registry, sessionId) {
         code: "session-active",
         error: "会话仍在运行，先切换到其他会话或停止它的工作后再删除",
       };
-    }
-    if (isUnknownSessionError(error)) {
-      return { ok: true, wasArchived: false, archivedFirst: false, unknown: true };
     }
     return { ok: false, code: "archive-failed", error: `归档失败：${errText(error)}` };
   }
@@ -1113,7 +1109,7 @@ async function deleteViaRegistry(registry, sessionId) {
       return fail("session-missing", 404, "会话已经不存在，刷新列表后再看。");
     }
     if (name === "WorkspaceSessionDeleteFailedError" || text.includes("delete-failed")) {
-      return fail("delete-failed", 500, "删除会话失败，根会话仍保留；刷新列表后重试。");
+      return fail("delete-failed", 500, "删除会话失败，可能有部分会话已清理；请刷新列表核对状态，工作文件已保留。");
     }
     return fail("delete-failed", 500, `官方删除失败：${message}`);
   }
@@ -1174,7 +1170,18 @@ export function buildPreview(sessionId) {
   } catch (error) {
     return { ok: false, code: "invalid-session-id", error: errText(error) };
   }
-  const located = locateSession(id);
+  let located;
+  try {
+    located = locateSession(id);
+  } catch (error) {
+    if (error && error.code === "SESSION_LOG_MISSING") {
+      return { ok: false, code: "log-missing", error: errText(error) };
+    }
+    if (error && (error.code === "SESSION_HEADER_UNVERIFIED" || error.code === "SESSION_ID_MISMATCH")) {
+      return { ok: false, code: "log-unreadable", error: errText(error) };
+    }
+    return { ok: false, code: error.code || "session-lookup-failed", error: errText(error) };
+  }
   if (!located) {
     return { ok: false, code: "session-missing", error: `会话目录已不存在：${id}` };
   }
@@ -1273,7 +1280,19 @@ export async function runPurge(body, services = {}) {
   const deleteFiles = body.deleteFiles === true;
   const allowOutside = body.allowOutside === true;
   const wanted = Array.isArray(body.paths) ? body.paths : null;
-  const located = locateSession(sessionId);
+  const expected = Array.isArray(body.expected) ? body.expected : [];
+  let located;
+  try {
+    located = locateSession(sessionId);
+  } catch (error) {
+    if (error && error.code === "SESSION_LOG_MISSING") {
+      return { ok: false, code: "log-missing", error: errText(error), httpStatus: 404 };
+    }
+    if (error && (error.code === "SESSION_HEADER_UNVERIFIED" || error.code === "SESSION_ID_MISMATCH")) {
+      return { ok: false, code: "log-unreadable", error: errText(error), httpStatus: 422 };
+    }
+    return { ok: false, code: error.code || "session-lookup-failed", error: errText(error), httpStatus: 409 };
+  }
   if (!located) {
     return {
       ok: false,
@@ -1282,13 +1301,13 @@ export async function runPurge(body, services = {}) {
       httpStatus: 404,
     };
   }
+  sessionId = located.sessionId;
 
   const logFile = path.join(located.dir, "session.v4.jsonl.zstd");
   let cwd = null;
   let artifacts = [];
   const warnings = [];
   let notices = [];
-  let scanDirs = [];
   let createdAt = null;
   if (fs.existsSync(logFile)) {
     try {
@@ -1301,7 +1320,6 @@ export async function runPurge(body, services = {}) {
       artifacts = collected.artifacts;
       warnings.push(...collected.warnings);
       notices = collected.notices;
-      scanDirs = collected.dirs;
     } catch (error) {
       if (deleteFiles) {
         return {
@@ -1351,9 +1369,14 @@ export async function runPurge(body, services = {}) {
 
   let plan = [];
   if (deleteFiles) {
-    const validation = validateDeletionPlan({ wanted, artifacts, cwd, allowOutside });
+    const validation = validateDeletionPlan({ wanted, artifacts, cwd, allowOutside, expected });
     if (!validation.ok) {
-      return { ...report, code: "invalid-paths", error: validation.error, httpStatus: 400 };
+      return {
+        ...report,
+        code: validation.code || "invalid-paths",
+        error: validation.error,
+        httpStatus: validation.code === "file-changed" ? 409 : 400,
+      };
     }
     plan = validation.plan;
     report.files.skipped.push(...validation.skipped);
@@ -1412,6 +1435,9 @@ export async function runPurge(body, services = {}) {
     if (!official.ok) {
       report.workspace.status = "failed";
       report.workspace.errors.push(official.error);
+      report.sessionDir.status = "unknown";
+      report.sessionDir.error = official.error;
+      report.sessionDir.removed = false;
       if (report.workspace.archivedFirst && typeof registry.unarchiveSession === "function") {
         try {
           await registry.unarchiveSession(sessionId);
@@ -1449,20 +1475,18 @@ export async function runPurge(body, services = {}) {
     }
 
     if (deleteFiles && report.sessionDir.removed) {
-      const result = await removeFiles(plan, cwd, allowOutside, createdAt);
+      const deletedKeys = new Set((official.deleted || []).map(idKey));
+      const effectivePlan = [];
+      for (const item of plan) {
+        const ownerKey = item.sessionId ? idKey(item.sessionId) : idKey(sessionId);
+        if (ownerKey && deletedKeys.has(ownerKey)) effectivePlan.push(item);
+        else report.files.skipped.push({ path: item.abs, reason: "所属会话未被官方删除，保留该文件" });
+      }
+      const result = await removeFiles(effectivePlan, cwd, allowOutside, createdAt);
       report.files.removed = result.removed;
       report.files.failed = result.failed;
       report.files.skipped.push(...result.skipped);
-      const dirsRemoved = new Set(result.dirsRemoved);
-      for (const dir of scanDirs) {
-        try {
-          await fsp.rmdir(dir);
-          dirsRemoved.add(dir);
-        } catch {
-          /* 目录非空或已不存在 */
-        }
-      }
-      report.files.dirsRemoved = [...dirsRemoved];
+      report.files.dirsRemoved = [];
     }
 
     if (report.sessionDir.removed) {
@@ -1493,23 +1517,6 @@ export async function runPurge(body, services = {}) {
 
   report.workspace.mode = "archive-manual";
 
-  if (deleteFiles) {
-    const result = await removeFiles(plan, cwd, allowOutside, createdAt);
-    report.files.removed = result.removed;
-    report.files.failed = result.failed;
-    report.files.skipped.push(...result.skipped);
-    const dirsRemoved = new Set(result.dirsRemoved);
-    for (const dir of scanDirs) {
-      try {
-        await fsp.rmdir(dir);
-        dirsRemoved.add(dir);
-      } catch {
-        /* 目录非空或已不存在 */
-      }
-    }
-    report.files.dirsRemoved = [...dirsRemoved];
-  }
-
   try {
     if (!isDirectSessionDir(located.dir)) throw new Error("会话目录归属校验失败");
     await fsp.rm(located.dir, { recursive: true, force: true });
@@ -1535,6 +1542,20 @@ export async function runPurge(body, services = {}) {
   }
 
   if (report.sessionDir.removed) {
+    if (deleteFiles) {
+      const rootKey = idKey(sessionId);
+      const effectivePlan = [];
+      for (const item of plan) {
+        const ownerKey = item.sessionId ? idKey(item.sessionId) : rootKey;
+        if (ownerKey === rootKey) effectivePlan.push(item);
+        else report.files.skipped.push({ path: item.abs, reason: "旧版只删除根会话，子会话产物保留" });
+      }
+      const result = await removeFiles(effectivePlan, cwd, allowOutside, createdAt);
+      report.files.removed = result.removed;
+      report.files.failed = result.failed;
+      report.files.skipped.push(...result.skipped);
+      report.files.dirsRemoved = [];
+    }
     const finalized = await finalizeWorkspace(registry, sessionId);
     report.workspace.detached = finalized.detached;
     report.workspace.unarchived = finalized.unarchived;

@@ -174,7 +174,7 @@ window.__ModuleLoader__.load({
               return;
             }
             setData(r);
-            setPicked(new Set((r.artifacts || []).filter((a) => a.deletable && a.created !== false).map((a) => a.path)));
+            setPicked(new Set((r.artifacts || []).filter((a) => a.deletable && a.defaultSelected === true && !a.outside).map((a) => a.path)));
             setPhase("ready");
           })
           .catch((e) => {
@@ -230,7 +230,7 @@ window.__ModuleLoader__.load({
       };
 
       const toggleAll = () => {
-        const existing = artifacts.filter((a) => a.deletable).map((a) => a.path);
+        const existing = artifacts.filter((a) => a.deletable && a.defaultSelected === true && !a.outside).map((a) => a.path);
         if (picked.size === existing.length) setPicked(new Set());
         else setPicked(new Set(existing));
       };
@@ -263,15 +263,16 @@ window.__ModuleLoader__.load({
         const ws = uiWs || svc("workspaces");
         if (!ws || typeof ws.archiveSession !== "function") return { archivedByUs: false };
         let already = false;
+        let wasPinned = false;
         const workspaces = svc("workspaces");
-        try {
-          const snapshot = workspaces && workspaces.list && workspaces.list.getSnapshot
-            ? workspaces.list.getSnapshot()
-            : null;
-          already = !!(snapshot && Array.isArray(snapshot.archivedSessionIds) && snapshot.archivedSessionIds.includes(sessionId));
-        } catch {
-          already = false;
+        const snapshot = workspaces && workspaces.list && workspaces.list.getSnapshot
+          ? workspaces.list.getSnapshot()
+          : null;
+        if (!snapshot || !Array.isArray(snapshot.archivedSessionIds)) {
+          throw new Error("工作区状态未就绪，无法确认会话归档状态");
         }
+        already = snapshot.archivedSessionIds.includes(sessionId);
+        wasPinned = Array.isArray(snapshot.pinnedSessionIds) && snapshot.pinnedSessionIds.includes(sessionId);
         await ws.archiveSession(sessionId);
         // 等客户端工作区快照收到归档状态：recentViews 只有在看到归档后才会释放该会话引用
         if (workspaces && workspaces.list && workspaces.list.getSnapshot) {
@@ -299,7 +300,7 @@ window.__ModuleLoader__.load({
             await new Promise((resolve) => setTimeout(resolve, 40));
           }
         }
-        return { archivedByUs: !already };
+        return { archivedByUs: !already, wasPinned };
       };
 
       /** 让侧栏收走一行：归档走官方 Workspace 服务，再刷新列表 */
@@ -331,16 +332,19 @@ window.__ModuleLoader__.load({
         setSidebarError("");
         setRefreshNote("");
         let archivedByUs = false;
+        let wasPinned = false;
         const rollbackArchive = async () => {
-          if (!archivedByUs) return;
+          if (!archivedByUs) return "";
           archivedByUs = false;
           try {
             const uiWs = svc("uiWorkspace");
             const ws = uiWs || svc("workspaces");
             if (ws && typeof ws.unarchiveSession === "function") await ws.unarchiveSession(sessionId);
+            if (wasPinned && uiWs && typeof uiWs.pinSession === "function") await uiWs.pinSession(sessionId);
             await refreshSessionList();
-          } catch {
-            /* 回滚失败不覆盖原始删除错误 */
+            return "";
+          } catch (error) {
+            return (error && error.message) || String(error);
           }
         };
         try {
@@ -349,14 +353,25 @@ window.__ModuleLoader__.load({
           try {
             const released = await releaseUiHold();
             archivedByUs = released.archivedByUs === true;
-          } catch {
-            /* 归档被拒时交给 host 的活动检查返回统一错误 */
+            wasPinned = released.wasPinned === true;
+          } catch (error) {
+            const msg = (error && error.message) || String(error);
+            setError(`无法释放当前窗口对会话的占用：${msg}`);
+            setErrorCode("session-release-failed");
+            setPhase("error");
+            return;
           }
           const body = {
             sessionId,
             deleteFiles,
             allowOutside,
             paths: deleteFiles ? Array.from(picked) : [],
+            expected: deleteFiles
+              ? Array.from(picked).map((p) => {
+                  const artifact = artifacts.find((item) => item.path === p);
+                  return { path: p, identity: artifact ? artifact.identity : null };
+                })
+              : [],
           };
           let r = null;
           for (let attempt = 0; attempt < 6; attempt++) {
@@ -368,8 +383,9 @@ window.__ModuleLoader__.load({
             break;
           }
           if (!r.ok && !r.partial) {
-            await rollbackArchive();
+            const rollbackError = await rollbackArchive();
             let message = r.error || "删除失败";
+            if (rollbackError) message += `；回滚失败：${rollbackError}`;
             if (r.code === "session-open") {
               try {
                 const ss = svc("sessions");
@@ -395,14 +411,14 @@ window.__ModuleLoader__.load({
           setPhase("done");
           if (!refreshed.ok) setRefreshNote(`列表刷新失败：${refreshed.error}`);
         } catch (e) {
-          await rollbackArchive();
-          setError(e.message || String(e));
+          const rollbackError = await rollbackArchive();
+          setError(`${(e && e.message) || String(e)}${rollbackError ? `；回滚失败：${rollbackError}` : ""}`);
           setErrorCode("");
           setPhase("error");
         }
       };
 
-      const blocked = Array.from(picked).some((p) => outsidePaths.has(p)) && !allowOutside;
+      const blocked = deleteFiles && Array.from(picked).some((p) => outsidePaths.has(p)) && !allowOutside;
 
       /* ── 子块 ─────────────────────────────────────────── */
 
@@ -447,7 +463,7 @@ window.__ModuleLoader__.load({
         h(
           "div",
           { style: { marginTop: 4 } },
-                "文件清单来自工具调用与目录扫描：write、edit、apply_patch、present 与子代理会话产物会纳入；出现命令、MCP、子代理调用时扫描工作目录中会话期间新增的文件与目录。命令写到工作目录之外的文件不在清单内。",
+                "文件清单来自工具调用与工作目录扫描：write、edit、apply_patch、present 与子代理会话产物会列出；命令、MCP、子代理调用触发普通文件候选扫描，候选默认不勾选。只有勾选的普通文件会被删除，目录不递归删除。",
         ),
       );
 
@@ -659,9 +675,10 @@ window.__ModuleLoader__.load({
         const existing = artifacts.filter((a) => a.deletable);
         const gone = artifacts.filter((a) => !a.exists).length;
         const dirs = artifacts.filter((a) => a.isDir).length;
-        const createdCount = existing.filter((a) => a.created !== false).length;
+        const defaultCandidates = existing.filter((a) => a.defaultSelected === true && !a.outside);
+        const createdCount = defaultCandidates.length;
         const preExisting = existing.length - createdCount;
-        const allChecked = existing.length > 0 && picked.size === existing.length;
+        const allChecked = defaultCandidates.length > 0 && picked.size === defaultCandidates.length;
 
         body = h(
           "div",
@@ -689,7 +706,7 @@ window.__ModuleLoader__.load({
             h(
               "div",
               { style: { color: C.muted, marginTop: 6 } },
-              `文件候选：${existing.length} 个可删；默认勾选 ${createdCount} 个会话期间新增${preExisting > 0 ? `，${preExisting} 个为已有文件仅被修改，默认不勾选` : ""}`,
+              `文件候选：${existing.length} 个可删；默认勾选 ${createdCount} 个本会话直接写入的新文件${preExisting > 0 ? `，其余 ${preExisting} 个为已有文件/交付记录/命令扫描候选，默认不勾选` : ""}`,
             ),
           ),
 
@@ -919,8 +936,7 @@ window.__ModuleLoader__.load({
                         { style: { color: C.muted, fontSize: 10, marginTop: 1 } },
                         `${ACTION_LABEL[a.action] || a.action} · ${fmtSize(a.size)}`,
                         a.isDir && typeof a.fileCount === "number" ? ` · ${a.fileCount} 个文件` : "",
-                        a.created === false ? " · 已有文件，默认不勾选" : "",
-                        a.source === "subagent" ? " · 来自子会话" : "",
+                        a.defaultSelected === true ? "" : a.source === "scan" ? " · 命令扫描候选，默认不勾选" : a.source === "subagent" ? " · 来自子会话，默认不勾选" : a.action === "present" ? " · 仅交付记录，默认不勾选" : " · 已有文件或未确认新建，默认不勾选",
                         outsidePaths.has(a.path) ? " · 工作目录外" : "",
                       ),
                     ),

@@ -1126,14 +1126,36 @@ async function releaseLiveAgent(services, sessionId) {
   const agent = agents.get(sessionId);
   if (!agent) return { ok: true, released: false };
   try {
+    // AgentLoop tracks the real teardown closure (cancel -> scope dispose ->
+    // data.close -> detach registries) in its private liveAgents Set. When the
+    // registry and the Set have the same size and order, the target's teardown
+    // is the closure at the same index. This is the only path that releases
+    // the session write handle for an already-open root Agent.
+    const agentLoop = services.agentLoop;
+    const liveSet = agentLoop && agentLoop.ownership && agentLoop.ownership.liveAgents;
+    let liveList = typeof agents.list === "function" ? agents.list() : [];
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      if (liveSet && typeof liveSet[Symbol.iterator] === "function" && liveList.length === liveSet.size) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      liveList = typeof agents.list === "function" ? agents.list() : [];
+    }
+    if (liveSet && typeof liveSet[Symbol.iterator] === "function" && liveList.length === liveSet.size) {
+      const index = liveList.indexOf(agent);
+      const disposer = index >= 0 ? [...liveSet][index] : undefined;
+      if (typeof disposer === "function") {
+        await disposer();
+        if (agents.get(sessionId) === undefined) return { ok: true, released: true, method: "agentLoop.teardown" };
+      }
+    }
     if (agent.scope && typeof agent.scope.dispose === "function") {
       await agent.scope.dispose();
+      return { ok: true, released: true, method: "scope" };
     } else if (agent.ctx && agent.ctx.fiber && typeof agent.ctx.fiber.dispose === "function") {
       await agent.ctx.fiber.dispose();
+      return { ok: true, released: true, method: "fiber" };
     } else {
       return { ok: false, released: false, error: "live agent has no disposable scope" };
     }
-    return { ok: true, released: true };
   } catch (error) {
     return { ok: false, released: false, error: errText(error) };
   }
@@ -1790,6 +1812,9 @@ export function apply(ctx) {
       },
       get agents() {
         return typeof webCtx.get === "function" ? webCtx.get("agents") : webCtx.agents;
+      },
+      get agentLoop() {
+        return typeof webCtx.get === "function" ? webCtx.get("agentLoop") : webCtx.agentLoop;
       },
       checkActivity:
         typeof webCtx.waterfall === "function"

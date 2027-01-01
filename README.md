@@ -35,7 +35,7 @@ DSH 自带的「归档」只是把会话从侧栏藏起来：聊天记录还躺�
 - **会话 ID 严格校验**：只接受 `session-<uuid>` 或裸 UUID，拒绝 `.`、`..`、路径分隔符与任意非 UUID 输入；只定位 `sessions/<bucket>/<id>` 的直接子目录，符号链接目录直接拒绝。
 - **路径白名单校验**：删除请求里的每个路径必须命中会话产物清单；目录目标一律拒绝，只删除普通文件；工作目录外文件需显式允许；工作目录内文件逐个校验父目录真实路径，阻断 junction / symlink 逃逸；请求省略 `paths` 时删除 0 个工作文件。
 - **走 Host 官方服务**：`0.4.0-rc.2` 起优先调用 `workspaceRegistry.deleteSession(id)`，由官方处理会话历史、子代理与侧会话、header 索引、工作区/归档/置顶引用；旧版 DSH 回退到 `archiveSession` + `unpinSession` + `detachSession` + `unarchiveSession`。投影缓存统一通过 `storageDomain` 的 `session_projcache` 表删除，不再直接改 `workspace.json`。
-- **打开中的会话也能删**：客户端把 `uiWorkspace` 写进 `exports.inject`，在调用 Host 前用 `uiWorkspace.archiveSession(id)` 归档并清空主视图；等客户端工作区快照收到归档态（最多 1500ms），再等 `sessions.retainInfo(id).referenceCount` 归零（最多 2000ms）释放引用。Host 侧在活动检查通过后、调用 `deleteSession` 前显式释放本进程仍存活的根 Agent scope（关闭写句柄）；Host 仍返回 `session-open` 时客户端自动重试 6 次（间隔 300ms）。最终失败且归档由本插件发起时自动 `unarchiveSession` 恢复，并在弹窗附上当前窗口剩余的引用来源。另一个 DSH 进程占用写锁时仍显示「会话还开着」并提示关闭占用它的窗口。
+- **打开中的会话也能删**：客户端把 `uiWorkspace` 写进 `exports.inject`，在调用 Host 前用 `uiWorkspace.archiveSession(id)` 归档并清空主视图；等客户端工作区快照收到归档态（最多 1500ms），再等 `sessions.retainInfo(id).referenceCount` 归零（最多 2000ms）释放引用。Host 侧在活动检查通过后、调用 `deleteSession` 前优先调用 AgentLoop 的 live teardown 闭包（`agents.list()` 与 `liveAgents` 同序映射），完整执行 cancel → scope dispose → data.close → detach，释放写入句柄；映射不可用时回退 `agent.scope.dispose()` / `agent.ctx.fiber.dispose()`。Host 仍返回 `session-open` 时客户端自动重试 6 次（间隔 300ms）。最终失败且归档由本插件发起时自动 `unarchiveSession` 恢复，并在弹窗附上当前窗口剩余的引用来源。另一个 DSH 进程占用写锁时仍显示「会话还开着」并提示关闭占用它的窗口。
 - **运行中会话保护**：0.4.0 先做非破坏性活动检查 `waterfall("workspace/session-activity")`，会话仍在运行时直接 409 中止，不写归档、不删盘；旧版 DSH 与活动检查不可用时回退 `archiveSession(id)`（不带 `stopActivity`），运行中抛 `workspace/session-active`，失败回滚归档。
 - **多会话投影缓存清理**：官方 `deleteSession` 返回的根会话与子会话/侧会话 id 逐个清理投影缓存，报告 `projcache.items` 记录每一条结果。
 - **多帧 zstd 解析**：按 zstd 帧结构遍历帧边界，逐帧解压；尾部截断帧、坏帧、坏 JSON 行都会进入 `warnings`，不静默丢弃。
@@ -92,7 +92,7 @@ Host 执行：
 ① 非破坏性活动检查 waterfall("workspace/session-activity", { sessionId: id })
    会话仍在运行时直接 409 session-active，不写归档、不删盘
    检查接口不可用时回退 workspaceRegistry.archiveSession(id)，失败时回滚归档
-② 释放本进程仍存活的根 Agent scope，关闭其写入句柄（活动检查通过后才执行）
+② 释放本进程仍存活的根 Agent：优先调用 AgentLoop live teardown 闭包，回退 scope/fiber dispose，关闭写入句柄（活动检查通过后才执行）
 ③ workspaceRegistry.deleteSession(id)
    官方删除根会话、子代理与侧会话、header 索引、工作区/归档/置顶引用
    返回已删除 id 列表（根会话在前）
@@ -252,7 +252,7 @@ node --check client.js
 node test/regression-test.mjs
 ```
 
-隔离回归测试使用临时 `DSH_HOME`，不会触碰真实会话。当前覆盖 **41 项**：非法会话 ID、目标目录定位、空 `paths`、缺省 `paths` 删除 0 个文件、清单外路径、外部路径开关、目录目标、junction 逃逸、活动会话中止、旧版工作区与投影缓存服务调用、`apply_patch` 与失败工具结果、多帧 zstd 与截断尾帧、投影缓存失败、工作区 detach 失败、HTTP 防护头、默认跳过外部文件、缺失工作区服务、目录删除失败保留工作文件并回滚归档、日志缺失与目录缺失区分，0.4.0 的 12 项：`deleteSession` 清理根会话与子会话、失败回滚且零删文件、释放超时返回 409 并回滚、活动会话不调用 `deleteSession`、未确认删除根会话判失败、子会话投影缓存失败转 `partial`、活动检查通过时不写归档、活动检查拒绝运行中会话、写入句柄占用映射 `session-open` 并给出中文指引、活动检查异常回退归档检查、存储后端不支持返回 501、插件版本号与 `package.json` 一致，产物与边界 10 项：命令扫描仅列普通文件候选且默认不勾选、修改已有文件默认不删除、显式勾选后删除已有文件、子代理会话产物合并、预览身份变化返回 409 并保留文件、归档 unknown 异常中止且不降级手动删除、fork/seed 继承前缀过滤、跨 bucket 子会话发现、旧版子会话产物保留、Host 释放 live Agent scope 后官方删除。
+隔离回归测试使用临时 `DSH_HOME`，不会触碰真实会话。当前覆盖 **42 项**：非法会话 ID、目标目录定位、空 `paths`、缺省 `paths` 删除 0 个文件、清单外路径、外部路径开关、目录目标、junction 逃逸、活动会话中止、旧版工作区与投影缓存服务调用、`apply_patch` 与失败工具结果、多帧 zstd 与截断尾帧、投影缓存失败、工作区 detach 失败、HTTP 防护头、默认跳过外部文件、缺失工作区服务、目录删除失败保留工作文件并回滚归档、日志缺失与目录缺失区分，0.4.0 的 12 项：`deleteSession` 清理根会话与子会话、失败回滚且零删文件、释放超时返回 409 并回滚、活动会话不调用 `deleteSession`、未确认删除根会话判失败、子会话投影缓存失败转 `partial`、活动检查通过时不写归档、活动检查拒绝运行中会话、写入句柄占用映射 `session-open` 并给出中文指引、活动检查异常回退归档检查、存储后端不支持返回 501、插件版本号与 `package.json` 一致，产物与边界 11 项：命令扫描仅列普通文件候选且默认不勾选、修改已有文件默认不删除、显式勾选后删除已有文件、子代理会话产物合并、预览身份变化返回 409 并保留文件、归档 unknown 异常中止且不降级手动删除、fork/seed 继承前缀过滤、跨 bucket 子会话发现、旧版子会话产物保留、Host 释放 live Agent scope 后官方删除、Host 优先调用 AgentLoop live teardown 闭包释放写句柄。
 
 宿主端是否装载：
 

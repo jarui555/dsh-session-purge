@@ -1259,6 +1259,46 @@ await test("host releases live agent scope before official deleteSession", async
   assert.equal(fs.existsSync(dir), false);
 });
 
+/* 42. AgentLoop live teardown 优先于 scope.dispose，完整释放写句柄 */
+await test("host prefers AgentLoop live teardown closure", async () => {
+  const id = "session-36363636-3636-4636-8636-363636363636";
+  const cwd = path.join(HOME, "work", "agent-loop-teardown");
+  fs.mkdirSync(cwd, { recursive: true });
+  const file = path.join(cwd, "teardown.txt");
+  writeSession(id, cwd, [{ name: "write", args: { file_path: file } }]);
+  touch(file, "x");
+  let present = true;
+  let scopeCalled = false;
+  const disposed = [];
+  const agent = { scope: { async dispose() { scopeCalled = true; } } };
+  const liveSet = new Set();
+  const disposer = async () => {
+    disposed.push(id);
+    present = false;
+    liveSet.delete(disposer);
+  };
+  liveSet.add(disposer);
+  const registry = makeRegistry([], { sessionId: id, deleteSession: true });
+  const out = await mod.runPurge(
+    { sessionId: id, deleteFiles: true, paths: [file] },
+    {
+      workspaceRegistry: registry,
+      storageDomain: {},
+      checkActivity: async () => [],
+      agents: {
+        get: () => (present ? agent : undefined),
+        list: () => (present ? [agent] : []),
+      },
+      agentLoop: { ownership: { liveAgents: liveSet } },
+    },
+  );
+  assert.equal(out.ok, true, JSON.stringify(out.errors));
+  assert.deepEqual(disposed, [id]);
+  assert.equal(scopeCalled, false);
+  assert.equal(out.workspace.liveAgentReleased, true);
+  assert.equal(fs.existsSync(file), false);
+});
+
 const failed = results.filter((item) => !item.ok);
 fs.writeFileSync(path.join(HERE, "regression-result.json"), JSON.stringify({ at: new Date().toISOString(), results }, null, 2));
 console.log(`\n${results.length - failed.length}/${results.length} passed`);
